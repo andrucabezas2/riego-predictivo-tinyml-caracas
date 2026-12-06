@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# PlatformIO / ESP32 build artifacts
+firmware_esp32/.pio/
+
+# OS files
+.DS_Store
+Thumbs.db

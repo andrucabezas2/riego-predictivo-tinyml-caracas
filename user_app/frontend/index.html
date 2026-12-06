@@ -1,0 +1,396 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#1b4332" />
+  <title>Invernadero Piloto Caracas | Riego Inteligente TinyML</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='14' fill='%231b4332'/><path d='M32 12C22 24 18 33 18 40a14 14 0 0 0 28 0c0-7-4-16-14-28z' fill='%2374c69d'/></svg>" />
+  <link rel="manifest" href="/static/manifest.json" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo" aria-hidden="true">💧</div>
+      <div>
+        <h1>Invernadero Piloto Caracas</h1>
+        <p class="subtitle">Riego Predictivo Inteligente (TinyML) · Cultivo: <strong id="hdr-crop">Cilantro</strong></p>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <span class="pill pill-offline" id="badge-network" title="Funciona directamente en la red local del invernadero sin necesitar internet">
+        ● 100 % Local (Sin Internet)
+      </span>
+      <span class="pill pill-fsm" id="badge-fsm">En espera · Todo normal</span>
+      <button class="btn btn-light btn-sm" id="btn-auth-toggle">Iniciar Sesión</button>
+    </div>
+  </header>
+
+  <nav class="tabs" role="tablist" aria-label="Secciones principales">
+    <button class="tab active" data-tab="panel">🌱 Panel Principal</button>
+    <button class="tab" data-tab="cultivo">⚙️ Cultivo y Ajustes</button>
+    <button class="tab" data-tab="bitacora">📋 Historial y Reportes</button>
+    <button class="tab" data-tab="laboratorio">🧪 Pruebas y Ahorro</button>
+  </nav>
+
+  <main class="container">
+    <!-- Aviso amigable cuando el usuario esta en modo solo lectura -->
+    <div id="guest-banner" class="info-banner">
+      <div>
+        <strong>Modo solo lectura:</strong> puedes ver los sensores y gráficos libremente. Para activar el riego o cambiar ajustes, inicia sesión local.
+      </div>
+      <button class="btn btn-primary btn-sm" id="btn-guest-login">Iniciar Sesión ahora</button>
+    </div>
+
+    <!-- Mensajes de confirmacion o alerta -->
+    <div id="alert-banner" class="alert hidden" role="status"></div>
+
+    <!-- ==================== TAB 1: PANEL PRINCIPAL ==================== -->
+    <section id="tab-panel" class="tab-content active">
+      <!-- Resumen visual rapido del estado del cultivo -->
+      <article class="card health-card" id="health-card">
+        <div class="health-left">
+          <div class="health-icon" id="health-icon">✅</div>
+          <div>
+            <h2 id="health-title">Cultivo hidratado y en condiciones óptimas</h2>
+            <p id="health-desc" class="muted">La humedad de las raíces está dentro del rango ideal para el cilantro (55 % – 75 %). No hace falta regar en este momento.</p>
+          </div>
+        </div>
+        <div class="health-gauge">
+          <div class="gauge-labels">
+            <span>Seco (&lt;<span id="g-crit">42</span>%)</span>
+            <span class="opt-txt">Óptimo (<span id="g-min">55</span>–<span id="g-max">75</span>%)</span>
+            <span>Saturado</span>
+          </div>
+          <div class="gauge-track">
+            <div class="gauge-zone-crit" id="gauge-zone-crit"></div>
+            <div class="gauge-zone-opt" id="gauge-zone-opt"></div>
+            <div class="gauge-marker" id="gauge-marker" title="Humedad actual"></div>
+            <div class="gauge-marker-pred" id="gauge-marker-pred" title="Predicción en 1 hora"></div>
+          </div>
+          <div class="gauge-legend">
+            <span><strong>●</strong> Actual</span>
+            <span><strong>◆</strong> Estimado en 1 hora</span>
+          </div>
+        </div>
+      </article>
+
+      <!-- Tarjetas de indicadores claros -->
+      <div class="kpi-grid">
+        <article class="card kpi">
+          <span class="kpi-label">Humedad en Raíces (Ahora)</span>
+          <strong class="kpi-value" id="kpi-soil">-- %</strong>
+          <span class="kpi-hint" id="kpi-soil-range">Ideal para cilantro: 55 % a 75 %</span>
+        </article>
+
+        <article class="card kpi kpi-accent">
+          <span class="kpi-label">Pronóstico en 1 Hora (TinyML)</span>
+          <strong class="kpi-value" id="kpi-pred">-- %</strong>
+          <span class="kpi-badge" id="kpi-decision">Calculando...</span>
+          <span class="kpi-hint">Estima cuánta humedad quedará si no se riega.</span>
+        </article>
+
+        <article class="card kpi">
+          <span class="kpi-label">Clima del Invernadero</span>
+          <strong class="kpi-value" id="kpi-env">-- °C</strong>
+          <span class="kpi-hint" id="kpi-et">Humedad del aire y evaporación actual</span>
+        </article>
+
+        <article class="card kpi">
+          <span class="kpi-label">Llave de Riego (Válvula)</span>
+          <strong class="kpi-value" id="kpi-valve">Cerrada</strong>
+          <span class="kpi-hint" id="kpi-liters">Agua usada hoy: 0.00 Litros</span>
+        </article>
+      </div>
+
+      <div class="grid-2">
+        <!-- Control manual y automatico simplificado -->
+        <article class="card">
+          <div class="card-header">
+            <div>
+              <h2>Control de Riego</h2>
+              <p class="muted">Elige si el sistema decide solo o si deseas regar manualmente.</p>
+            </div>
+            <span class="meta-pill" id="meta-latency">IA local: -- ms</span>
+          </div>
+
+          <div class="control-block">
+            <label for="select-mode">¿Cómo quieres que funcione el sistema?</label>
+            <div class="row">
+              <select id="select-mode" class="grow">
+                <option value="AUTO_TINYML">🤖 Automático Inteligente (TinyML decide por ti)</option>
+                <option value="MANUAL">🖐️ Solo Manual (solo riega cuando tú lo indiques)</option>
+                <option value="MAINTENANCE">🔧 Mantenimiento (riego pausado)</option>
+              </select>
+              <button class="btn btn-primary" id="btn-set-mode">Guardar Modo</button>
+            </div>
+            <p class="field-help">Cambiar el modo requiere usuario <strong>Agrónomo</strong>.</p>
+          </div>
+
+          <hr class="divider" />
+
+          <div class="control-block">
+            <label>Riego Manual Rápido</label>
+            <p class="field-help">Selecciona un tiempo rápido o escribe los segundos exactos. El sistema se detendrá solo al terminar.</p>
+            <div class="quick-pills">
+              <button type="button" class="pill-btn" data-sec="30">30 seg · Ligero</button>
+              <button type="button" class="pill-btn active" data-sec="60">60 seg · Moderado</button>
+              <button type="button" class="pill-btn" data-sec="90">90 seg · Profundo</button>
+            </div>
+            <div class="row">
+              <div class="input-with-unit">
+                <input type="number" id="input-manual-sec" value="60" min="5" max="300" />
+                <span>segundos</span>
+              </div>
+              <span class="liters-preview" id="manual-liters-preview">≈ 1.80 Litros</span>
+            </div>
+            <div class="row mt-sm">
+              <button class="btn btn-success grow" id="btn-manual-irrigate">💧 Activar Riego Ahora</button>
+              <button class="btn btn-secondary" id="btn-stop-valve">Detener</button>
+            </div>
+          </div>
+
+          <div class="emergency-box">
+            <button class="btn btn-danger btn-block" id="btn-emergency">
+              🛑 PARADA DE EMERGENCIA (Cerrar todo de inmediato)
+            </button>
+            <button class="btn btn-outline btn-block hidden" id="btn-clear-emergency">
+              ✅ Liberar Parada de Emergencia y volver a operar
+            </button>
+          </div>
+        </article>
+
+        <!-- Grafico de evolucion -->
+        <article class="card">
+          <div class="card-header">
+            <div>
+              <h2>Evolución de Humedad vs. Pronóstico</h2>
+              <p class="muted">Compara la humedad real con lo que predijo la IA para la próxima hora.</p>
+            </div>
+            <button class="btn btn-outline btn-sm" id="btn-sim-step" title="Avanza 15 minutos en el emulador para ver el siguiente cálculo">
+              ⏩ Simular +15 min
+            </button>
+          </div>
+          <canvas id="chart-telemetry" width="560" height="245"></canvas>
+          <div class="legend">
+            <span><i class="dot dot-soil"></i>Humedad real (%)</span>
+            <span><i class="dot dot-pred"></i>Pronóstico a +1 hora (%)</span>
+            <span><i class="dot dot-opt"></i>Franja ideal del cultivo</span>
+            <span><i class="dot dot-crit"></i>Límite de sequía</span>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 2: CULTIVO Y AJUSTES ==================== -->
+    <section id="tab-cultivo" class="tab-content">
+      <article class="card">
+        <div class="card-header">
+          <div>
+            <h2>Ajustes del Cultivo y Sensores</h2>
+            <p class="muted">Todo lo que guardes aquí queda en la memoria permanente (NVS) del controlador ESP32, así no se pierde si se va la luz.</p>
+          </div>
+          <span class="meta-pill">Rol: Agrónomo</span>
+        </div>
+
+        <div class="presets-box">
+          <span class="presets-title">¿Cambias de cultivo? Elige una plantilla rápida:</span>
+          <div class="row">
+            <button type="button" class="btn btn-outline btn-sm preset-btn" data-crop="Cilantro (Coriandrum sativum)" data-min="55" data-max="75" data-crit="42">🌿 Cilantro (55–75%)</button>
+            <button type="button" class="btn btn-outline btn-sm preset-btn" data-crop="Lechuga (Lactuca sativa)" data-min="60" data-max="80" data-crit="48">🥬 Lechuga (60–80%)</button>
+            <button type="button" class="btn btn-outline btn-sm preset-btn" data-crop="Albahaca (Ocimum basilicum)" data-min="50" data-max="70" data-crit="38">🌱 Albahaca (50–70%)</button>
+          </div>
+        </div>
+
+        <form id="form-config" class="form-grid">
+          <div class="field">
+            <label for="cfg-crop">Nombre del Cultivo</label>
+            <input type="text" id="cfg-crop" required />
+            <small>Aparecerá en el panel principal y en los reportes.</small>
+          </div>
+
+          <div class="field">
+            <label for="cfg-opt-min">Humedad Mínima Ideal (%)</label>
+            <input type="number" step="0.5" id="cfg-opt-min" required />
+            <small>Si el pronóstico baja de aquí, se activa riego preventivo.</small>
+          </div>
+
+          <div class="field">
+            <label for="cfg-opt-max">Humedad Máxima Ideal (%)</label>
+            <input type="number" step="0.5" id="cfg-opt-max" required />
+            <small>Límite superior saludable para evitar hongos en raíces.</small>
+          </div>
+
+          <div class="field">
+            <label for="cfg-critical">Nivel Crítico de Sequía (%)</label>
+            <input type="number" step="0.5" id="cfg-critical" required />
+            <small>Por debajo de este valor el cultivo sufre estrés hídrico.</small>
+          </div>
+
+          <div class="field">
+            <label for="cfg-max-sec">Límite de Seguridad por Riego (seg)</label>
+            <input type="number" id="cfg-max-sec" required />
+            <small>Protección anti-inundación: cierra la válvula al llegar a este tiempo.</small>
+          </div>
+
+          <div class="field">
+            <label for="cfg-flow">Caudal de los Goteros (Litros/min)</label>
+            <input type="number" step="0.1" id="cfg-flow" required />
+            <small>Sirve para calcular con exactitud cuántos litros se aplicaron.</small>
+          </div>
+
+          <div class="field">
+            <label for="cfg-adc-dry">Calibración Sensor en Seco (ADC)</label>
+            <input type="number" id="cfg-adc-dry" required />
+            <small>Lectura del sensor fuera del suelo (equivale a 0 % humedad).</small>
+          </div>
+
+          <div class="field">
+            <label for="cfg-adc-wet">Calibración Sensor en Agua (ADC)</label>
+            <input type="number" id="cfg-adc-wet" required />
+            <small>Lectura del sensor sumergido (equivale a 100 % humedad).</small>
+          </div>
+
+          <div class="form-actions">
+            <button type="submit" class="btn btn-primary">💾 Guardar Cambios en Memoria Permanente</button>
+          </div>
+        </form>
+      </article>
+    </section>
+
+    <!-- ==================== TAB 3: HISTORIAL Y REPORTES ==================== -->
+    <section id="tab-bitacora" class="tab-content">
+      <article class="card">
+        <div class="card-header">
+          <div>
+            <h2>Historial de Riegos y Eventos (Bitácora INSAI)</h2>
+            <p class="muted">Registro automático de cada riego, alerta o cambio de configuración. Puedes descargarlo en Excel/CSV.</p>
+          </div>
+          <button class="btn btn-success" id="btn-export-csv">⬇️ Descargar Reporte CSV</button>
+        </div>
+
+        <div class="filters">
+          <select id="filter-type" aria-label="Filtrar por tipo de evento">
+            <option value="ALL">Ver todos los eventos</option>
+            <option value="TINYML_IRRIGATION">🤖 Riego Automático (TinyML)</option>
+            <option value="MANUAL_IRRIGATION">🖐️ Riego Manual</option>
+            <option value="SENSOR_FAULT">⚠️ Fallo de Sensor</option>
+            <option value="POWER_OUTAGE">⚡ Corte Eléctrico</option>
+            <option value="POWER_RECOVERY">🔋 Recuperación Eléctrica</option>
+            <option value="EMERGENCY_STOP">🛑 Parada de Emergencia</option>
+            <option value="CONFIG_UPDATED">⚙️ Cambio de Ajustes</option>
+          </select>
+          <input type="date" id="filter-from" title="Desde fecha" />
+          <input type="date" id="filter-to" title="Hasta fecha" />
+          <button class="btn btn-outline" id="btn-filter-logs">Aplicar Filtro</button>
+          <span class="logs-summary" id="logs-summary"></span>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Fecha y Hora</th>
+                <th>Evento</th>
+                <th>Responsable</th>
+                <th>Descripción</th>
+                <th>Agua (L)</th>
+              </tr>
+            </thead>
+            <tbody id="logs-tbody"></tbody>
+          </table>
+        </div>
+      </article>
+    </section>
+
+    <!-- ==================== TAB 4: PRUEBAS Y AHORRO ==================== -->
+    <section id="tab-laboratorio" class="tab-content">
+      <div class="grid-2">
+        <article class="card">
+          <h2>Simulador de Clima y Fallos</h2>
+          <p class="muted">Haz clic en cualquier escenario para probar cómo reacciona el sistema sin poner en riesgo plantas reales (requiere rol <strong>Agrónomo</strong>).</p>
+
+          <div class="scenario-list">
+            <button class="scenario-card scenario-btn" data-scenario="hot_dry_day">
+              <strong>☀️ Día Caluroso y Seco (33 °C)</strong>
+              <span>Aumenta la evaporación para ver cómo TinyML anticipa el riego antes de que se seque el suelo.</span>
+            </button>
+            <button class="scenario-card scenario-btn" data-scenario="cloudy_humid_day">
+              <strong>☁️ Día Nublado y Húmedo (88 % HR)</strong>
+              <span>Reduce la evaporación para confirmar que el sistema ahorra agua y evita regar de más.</span>
+            </button>
+            <button class="scenario-card scenario-btn warn" data-scenario="power_outage_2h">
+              <strong>⚡ Simular Corte Eléctrico (2 horas)</strong>
+              <span>Cierra la válvula de forma segura, adelanta 2 horas y recupera todos los ajustes desde NVS.</span>
+            </button>
+            <button class="scenario-card scenario-btn danger" data-scenario="soil_sensor_fault">
+              <strong>🔌 Simular Desconexión de Sensor</strong>
+              <span>Activa el Modo Seguro (Fail-Safe) y bloquea el riego para evitar inundaciones.</span>
+            </button>
+            <button class="scenario-card scenario-btn" data-scenario="internet_outage">
+              <strong>📡 Simular Corte Total de Internet</strong>
+              <span>Demuestra que el sistema sigue operando al 100 % en la red local sin conexión externa.</span>
+            </button>
+            <button class="scenario-card scenario-btn ok" data-scenario="recover_normal">
+              <strong>✅ Restaurar Operación Normal</strong>
+              <span>Limpia todos los fallos simulados y regresa al clima normal de Caracas.</span>
+            </button>
+          </div>
+        </article>
+
+        <article class="card">
+          <h2>¿Cuánta agua ahorra TinyML? (Prueba de 30 días)</h2>
+          <p class="muted">Comparación validada en el microclima de Caracas entre un temporizador tradicional, un sensor simple y este sistema predictivo.</p>
+          <canvas id="chart-savings" width="520" height="225"></canvas>
+          <div class="metrics-badges" id="thesis-badges"></div>
+          <div class="callout-ok" id="savings-callout">
+            Cargando resumen de desempeño del modelo...
+          </div>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <!-- ==================== MODAL DE INICIO DE SESION LOCAL ==================== -->
+  <div id="auth-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="card-header">
+        <h2>Iniciar Sesión Local</h2>
+        <button type="button" class="btn-icon" id="btn-auth-close" aria-label="Cerrar">✕</button>
+      </div>
+      <p class="muted">Selecciona tu perfil para operar el invernadero. No se requiere internet.</p>
+
+      <div class="quick-roles">
+        <button type="button" class="role-card" id="quick-agronomo">
+          <strong>👩‍🌾 Agrónomo (Admin)</strong>
+          <span>Control total, ajustes y pruebas</span>
+          <code>PIN: 2025</code>
+        </button>
+        <button type="button" class="role-card" id="quick-operador">
+          <strong>🧑‍🔧 Operador de Campo</strong>
+          <span>Monitoreo, riego manual y reportes</span>
+          <code>PIN: 1234</code>
+        </button>
+      </div>
+
+      <form id="form-login">
+        <div class="field">
+          <label for="login-user">Usuario</label>
+          <select id="login-user">
+            <option value="agronomo">agronomo (Administrador / Agrónomo)</option>
+            <option value="operador">operador (Operador de Campo)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="login-pin">PIN de Acceso</label>
+          <input type="password" id="login-pin" placeholder="Ingresa el PIN (2025 o 1234)" required />
+        </div>
+        <button type="submit" class="btn btn-primary btn-block">Entrar al Sistema</button>
+      </form>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

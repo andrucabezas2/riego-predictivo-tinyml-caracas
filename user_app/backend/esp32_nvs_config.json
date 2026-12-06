@@ -1,0 +1,12 @@
+{
+  "crop_name": "Cilantro (Coriandrum sativum)",
+  "soil_opt_min": 55.0,
+  "soil_opt_max": 75.0,
+  "soil_critical": 42.0,
+  "hysteresis_pct": 3.0,
+  "drip_flow_l_min": 1.8,
+  "max_irrigation_sec": 120,
+  "adc_dry": 3150,
+  "adc_wet": 1280,
+  "mode": "AUTO_TINYML"
+}

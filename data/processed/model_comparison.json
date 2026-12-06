@@ -1,0 +1,42 @@
+{
+  "selected_model": "TinyML_Conv1D",
+  "selection_rationale": "Modelo seleccionado por mayor precision predictiva, bajo RMSE y compatibilidad nativa con operadores INT8 de TFLite Micro en ESP32.",
+  "candidates": [
+    {
+      "model_name": "TinyML_MLP",
+      "params": 1672,
+      "est_int8_kb": 3.39,
+      "test_rmse_pct": 1.0502,
+      "test_mae_pct": 0.4023,
+      "test_r2": 0.9784,
+      "test_accuracy": 0.9237,
+      "test_f1_macro": 0.8962,
+      "test_f1_weighted": 0.9211,
+      "epochs_trained": 45
+    },
+    {
+      "model_name": "TinyML_Conv1D",
+      "params": 1364,
+      "est_int8_kb": 3.09,
+      "test_rmse_pct": 1.0727,
+      "test_mae_pct": 0.4181,
+      "test_r2": 0.9775,
+      "test_accuracy": 0.9476,
+      "test_f1_macro": 0.9302,
+      "test_f1_weighted": 0.9462,
+      "epochs_trained": 40
+    },
+    {
+      "model_name": "TinyML_LSTM",
+      "params": 1876,
+      "est_int8_kb": 3.59,
+      "test_rmse_pct": 1.1196,
+      "test_mae_pct": 0.4359,
+      "test_r2": 0.9755,
+      "test_accuracy": 0.9645,
+      "test_f1_macro": 0.9584,
+      "test_f1_weighted": 0.9645,
+      "epochs_trained": 43
+    }
+  ]
+}

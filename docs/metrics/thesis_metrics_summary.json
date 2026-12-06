@@ -1,0 +1,91 @@
+{
+  "quantization": {
+    "model_name": "TinyML_Conv1D",
+    "fp32": {
+      "size_bytes": 11420,
+      "size_kb": 11.15,
+      "rmse_pct": 1.0727,
+      "mae_pct": 0.4181,
+      "r2": 0.9775,
+      "accuracy": 0.9476,
+      "f1_macro": 0.9302,
+      "host_latency_ms": 0.0265
+    },
+    "int8": {
+      "size_bytes": 9368,
+      "size_kb": 9.15,
+      "tensor_arena_kb": 12.0,
+      "rmse_pct": 1.0998,
+      "mae_pct": 0.4544,
+      "r2": 0.9764,
+      "accuracy": 0.9445,
+      "f1_macro": 0.9271,
+      "host_latency_ms": 0.1051,
+      "est_esp32_latency_ms": 1.89
+    },
+    "compression_ratio": 1.22,
+    "accuracy_drop_pct": 0.308,
+    "meets_flash_budget_40kb": true,
+    "meets_ram_budget_16kb": true,
+    "meets_accuracy_drop_2pct": true
+  },
+  "int8_test_metrics": {
+    "rmse_pct": 1.0998,
+    "mae_pct": 0.4544,
+    "r2": 0.9764,
+    "accuracy": 0.9445,
+    "f1_macro": 0.9271,
+    "confusion_matrix": [
+      [
+        482,
+        8,
+        0
+      ],
+      [
+        16,
+        592,
+        3
+      ],
+      [
+        0,
+        45,
+        151
+      ]
+    ]
+  },
+  "water_comparison_30d": {
+    "simulation_days": 30,
+    "temporizador_fijo": {
+      "total_liters_m2": 750.0,
+      "daily_avg_liters_m2": 25.0,
+      "irrigation_events": 60,
+      "stress_events_steps": 0,
+      "stress_hours": 0.0,
+      "overwatering_steps": 273,
+      "time_in_optimal_pct": 84.24,
+      "mean_soil_moisture_pct": 66.11
+    },
+    "reactivo_umbral": {
+      "total_liters_m2": 495.0,
+      "daily_avg_liters_m2": 16.5,
+      "irrigation_events": 33,
+      "stress_events_steps": 0,
+      "stress_hours": 0.0,
+      "overwatering_steps": 0,
+      "time_in_optimal_pct": 54.31,
+      "mean_soil_moisture_pct": 57.39
+    },
+    "predictivo_tinyml": {
+      "total_liters_m2": 507.0,
+      "daily_avg_liters_m2": 16.9,
+      "irrigation_events": 169,
+      "stress_events_steps": 0,
+      "stress_hours": 0.0,
+      "overwatering_steps": 0,
+      "time_in_optimal_pct": 80.52,
+      "mean_soil_moisture_pct": 57.16
+    },
+    "ahorro_hidrico_vs_temporizador_pct": 32.4,
+    "ahorro_hidrico_vs_reactivo_pct": -2.42
+  }
+}
