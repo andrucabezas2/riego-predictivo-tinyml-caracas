@@ -13,6 +13,7 @@
 **Predice la humedad del suelo a +60 minutos directamente dentro de un microcontrolador ESP32, sin internet ni nube, logrando un 32.4 % de ahorro de agua y cero estrés hídrico.**
 
 [¿Qué hace?](#-qué-hace-este-proyecto) •
+[Demo en Vivo](#-demo-visual-de-la-aplicación-web-offline-pwa) •
 [¿Por qué?](#-por-qué-se-hace) •
 [¿Cómo funciona?](#%EF%B8%8F-cómo-funciona) •
 [Resultados](#-resultados-verificados) •
@@ -51,6 +52,36 @@ A diferencia de un riego tradicional que solo enciende el agua a horas fijas o e
    - `Clase 1` — **Riego preventivo corto (45 s)** antes de que el sustrato pierda demasiada agua.
    - `Clase 2` — **Riego profundo (95 s)** cuando se proyecta una caída fuerte de humedad.
 5. **Se controla desde el celular o PC sin internet**, gracias a una aplicación web local (**PWA**) conectada al Wi-Fi propio del invernadero, con roles de usuario, parada de emergencia y exportación de bitácoras en CSV para trazabilidad fitosanitaria (**INSAI**).
+
+---
+
+## 🎬 Demo Visual de la Aplicación Web Offline (PWA)
+
+Recorrido real por el sistema ejecutándose **100 % local** (panel en vivo, inicio de sesión por PIN, riego manual temporizado, parada de emergencia, ajustes NVS, bitácora CSV INSAI y simulación de fallo de sensor `FAIL_SAFE`):
+
+<div align="center">
+  <img src="docs/media/demo_pwa.gif" alt="Demostración animada de la PWA de riego predictivo TinyML" width="90%" />
+</div>
+
+> 🎥 **Video demo de respaldo (MP4 en alta resolución, ~42 s con subtítulos explicativos):**  
+> Puedes verlo o descargarlo directamente desde [**`docs/media/demo_sistema_tinyml.mp4`**](docs/media/demo_sistema_tinyml.mp4) *(ideal para presentaciones o defensa sin depender de conexión en vivo).*
+
+<details>
+<summary>🖼️ Ver capturas individuales de cada pantalla (clic para desplegar)</summary>
+
+| Panel Operativo en Vivo (TinyML) | Riego Manual Temporizado |
+| :---: | :---: |
+| ![Panel Operativo](docs/media/screenshots/03_panel_operativo.png) | ![Riego Manual](docs/media/screenshots/04_riego_manual.png) |
+
+| Parada de Emergencia | Cultivo, Plantillas y Calibración NVS |
+| :---: | :---: |
+| ![Parada de Emergencia](docs/media/screenshots/05_parada_emergencia.png) | ![Cultivo y Ajustes](docs/media/screenshots/06_cultivo_ajustes.png) |
+
+| Bitácora INSAI y Exportación CSV | Laboratorio de Fallos (`FAIL_SAFE`) y Ahorro |
+| :---: | :---: |
+| ![Bitácora INSAI](docs/media/screenshots/07_historial_insai.png) | ![Laboratorio Fail-Safe](docs/media/screenshots/08_pruebas_failsafe.png) |
+
+</details>
 
 ---
 
@@ -209,7 +240,14 @@ Puedes usar este proyecto de **dos maneras**: probarlo completo en tu computador
 - 1 × **Módulo relé optoacoplado** (1 canal)
 - 1 × **Electroválvula solenoide 12V Normalmente Cerrada (NC)** (o mini bomba de riego) + fuente de 12V y línea de micro-goteo
 
-#### 2. Mapa de conexiones (Pines definidos en `firmware_esp32/include/config.h`)
+#### 2. Esquema visual de cableado y mapa de conexiones
+
+<div align="center">
+  <img src="docs/media/esquema_cableado_esp32.svg" alt="Esquema de cableado del ESP32 con sensores y electroválvula" width="95%" />
+</div>
+
+*Pines verificados según [`firmware_esp32/include/config.h`](firmware_esp32/include/config.h):*
+
 | Componente | Pin del ESP32 | Notas |
 | :--- | :---: | :--- |
 | Sensor Capacitivo Humedad Suelo | **GPIO 34** (`ADC1_CH6`) | Entrada analógica 12-bit (`0..4095`) |
@@ -277,10 +315,11 @@ riego-predictivo-tinyml-caracas/
 ├── user_app/                 # Aplicación Web Offline-First (PWA) + Emulador de ESP32
 │   ├── backend/              # Servidor FastAPI, emulador TinyML INT8, config NVS y SQLite
 │   └── frontend/             # Interfaz responsiva HTML/CSS/JS + Service Worker offline
-├── docs/                     # Documentación de arquitectura, manual técnico y gráficas 300 DPI
+├── docs/                     # Documentación de arquitectura, manual técnico, gráficas y multimedia
 │   ├── ARQUITECTURA_SISTEMA.md
 │   ├── MANUAL_TECNICO.md
-│   └── metrics/
+│   ├── metrics/              # Gráficas 300 DPI y resumen JSON de métricas
+│   └── media/                # Esquema de cableado SVG, GIF demo, video MP4 y capturas PWA
 ├── tests/                    # Suite de pruebas automatizadas (pytest)
 │   └── test_pipeline.py
 └── requirements.txt          # Dependencias Python
