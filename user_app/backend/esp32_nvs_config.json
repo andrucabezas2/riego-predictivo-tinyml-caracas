@@ -5,7 +5,9 @@
   "soil_critical": 42.0,
   "hysteresis_pct": 3.0,
   "drip_flow_l_min": 1.8,
-  "max_irrigation_sec": 120,
+  "max_irrigation_sec": 180,
+  "bed_area_m2": 1.0,
+  "root_depth_cm": 20.0,
   "adc_dry": 3150,
   "adc_wet": 1280,
   "mode": "AUTO_TINYML"

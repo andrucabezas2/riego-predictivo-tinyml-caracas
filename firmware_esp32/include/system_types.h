@@ -2,10 +2,12 @@
 #define SYSTEM_TYPES_H
 
 // ============================================================================
-// Tipos de Datos Compartidos entre Modulos del Firmware ESP32
+// Tipos de Datos Compartidos y Sincronizacion Thread-Safe (FreeRTOS ESP32)
 // ============================================================================
 
 #include <Arduino.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 
 enum class OperatingMode : uint8_t {
     AUTO_TINYML = 0,
@@ -55,6 +57,8 @@ struct AgronomicConfig {
     float soil_critical;
     float hysteresis_pct;
     float drip_flow_l_min;
+    float bed_area_m2;
+    float root_depth_cm;
     uint32_t max_irrigation_sec;
     int adc_dry;
     int adc_wet;
@@ -75,7 +79,7 @@ struct ActuatorStatus {
 // Prototipos de modulos
 namespace SensorManager {
     void begin();
-    SensorReading readSynchronized(const AgronomicConfig& cfg, uint32_t now_epoch);
+    SensorReading readSynchronized(const AgronomicConfig& cfg, uint32_t now_epoch, bool recent_irrigation = false);
     void injectFault(bool soil_fault, bool env_fault);
     uint8_t consecutiveFaultCount();
 }
@@ -113,7 +117,8 @@ namespace StorageRTC {
 
 namespace LocalAPI {
     void begin(AgronomicConfig* cfg_ptr, SensorReading* last_reading_ptr,
-               TinyMLPrediction* last_pred_ptr, SystemFSMState* fsm_state_ptr);
+               TinyMLPrediction* last_pred_ptr, SystemFSMState* fsm_state_ptr,
+               SemaphoreHandle_t state_mutex);
 }
 
 #endif // SYSTEM_TYPES_H

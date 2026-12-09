@@ -20,7 +20,15 @@ pip install -r requirements.txt
 
 ## 2. Ejecución del Pipeline TinyML (Etapas 1 y 2)
 
-Ejecutar los scripts en orden secuencial desde la raíz del repositorio:
+Puedes ejecutar todo el proyecto con el orquestador único en un solo comando:
+
+```bash
+python run_project.py --rebuild-ml   # Regenera dataset, modelo INT8 y gráficos 300 DPI
+python run_project.py --test         # Ejecuta las 7 suites de pruebas (pytest)
+python run_project.py --serve        # Inicia el servidor local PWA en puerto 8000
+```
+
+O ejecutar los scripts individualmente desde la raíz del repositorio:
 
 ```bash
 python ml_pipeline/01_data_generator.py
@@ -30,17 +38,17 @@ python ml_pipeline/04_quantize_tflm.py
 python ml_pipeline/05_evaluate_metrics.py
 ```
 
-### Resultados verificados del modelo cuantizado INT8 (Capítulo VI)
+### Resultados verificados del modelo cuantizado INT8 Causal v2 (Capítulo VI)
 
-| Métrica | Modelo Float32 (Conv1D) | Modelo Cuantizado INT8 (TFLM) | Requisito de Tesis |
+| Métrica | Modelo Float32 (`TinyML_MLP`) | Modelo Cuantizado INT8 (TFLM) | Requisito de Tesis |
 | :--- | :---: | :---: | :---: |
-| **Tamaño en Flash** | 11.15 KB | **9.15 KB** | < 40 KB (Cumple) |
+| **Tamaño en Flash** | 10.08 KB | **7.05 KB** | < 40 KB (Cumple) |
 | **Tensor Arena RAM** | — | **12.0 KB** | < 16 KB (Cumple) |
-| **Accuracy (3 clases)** | 94.76 % | **94.45 %** | Caída < 2 % (**0.31 %**, Cumple) |
-| **F1-Score Macro** | 0.9302 | **0.9271** | Alto balance multiclase |
-| **RMSE (+60 min)** | 1.07 % | **1.10 %** | Alta precisión predictiva |
-| **R² (+60 min)** | 0.9775 | **0.9764** | Excelente ajuste físico |
-| **Latencia estimada ESP32** | — | **~1.89 ms** | Tiempo real (< 50 ms) |
+| **Accuracy (3 clases)** | 94.37 % | **94.29 %** | Caída < 2 % (**0.077 %**, Cumple) |
+| **F1-Score Macro** | 0.9200 | **0.9167** | Alto balance multiclase |
+| **RMSE (+60 min)** | 0.63 % | **0.69 %** | Alta precisión predictiva |
+| **R² (+60 min)** | 0.9923 | **0.9907** | Excelente ajuste físico |
+| **Latencia estimada ESP32** | — | **~1.42 ms** | Tiempo real (< 50 ms) |
 
 ### Comparativa de Consumo Hídrico (Simulación de 30 días en Caracas)
 
@@ -48,9 +56,9 @@ python ml_pipeline/05_evaluate_metrics.py
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **Temporizador Fijo** | 750.0 | 25.0 | 0 | 84.24 % | 273 pasos |
 | **Reactivo por Umbral** | 495.0 | 16.5 | 0 | 54.31 % | 0 pasos |
-| **Predictivo TinyML (INT8)** | **507.0** | **16.9** | **0** | **80.52 %** | **0 pasos** |
+| **Predictivo TinyML (INT8)** | **516.0** | **17.2** | **0** | **80.14 %** | **0 pasos** |
 
-> **Conclusión cuantitativa:** El sistema predictivo TinyML logra un **32.4 % de ahorro hídrico** frente al temporizador fijo tradicional, elimina completamente los 273 episodios de sobre-riego y mantiene el cultivo de cilantro en su rango óptimo un **80.52 %** del tiempo (frente a solo 54.31 % del control reactivo), con **cero eventos de estrés hídrico (< 42 %)**.
+> **Conclusión cuantitativa:** El sistema predictivo TinyML logra un **31.2 % de ahorro hídrico** frente al temporizador fijo tradicional, elimina completamente los 273 episodios de sobre-riego y mantiene el cultivo de cilantro en su rango óptimo un **80.14 %** del tiempo (frente a solo 54.31 % del control reactivo), con **cero eventos de estrés hídrico (< 42 %)** y filtrado 100 % causal Hampel-Kalman sin sesgo temporal.
 
 ---
 

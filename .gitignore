@@ -10,6 +10,11 @@ env/
 # PlatformIO / ESP32 build artifacts
 firmware_esp32/.pio/
 
+# Runtime local state
+*.db-journal
+*.db-wal
+.env
+
 # OS files
 .DS_Store
 Thumbs.db

@@ -1,7 +1,8 @@
 /**
  * @file storage_rtc.cpp
- * @brief Persistencia no volatil en NVS (Preferences) y LittleFS para recuperacion
- *        inmediata tras cortes electricos, bitacora CSV auditada y reloj DS3231 RTC.
+ * @brief Persistencia no volatil en NVS (Preferences) y LittleFS con rotacion
+ *        automatica de bitacora (128 KB) para proteger la memoria Flash del ESP32,
+ *        recuperacion tras cortes electricos y reloj DS3231 RTC sincronizado.
  */
 
 #include "config.h"
@@ -9,6 +10,7 @@
 #include <Preferences.h>
 #include <LittleFS.h>
 #include <Wire.h>
+#include <cstdio>
 #include <cstring>
 
 #if !SIMULATION_MODE
@@ -22,9 +24,18 @@ namespace {
 Preferences g_prefs;
 bool g_fs_ok  = false;
 bool g_rtc_ok = false;
-uint32_t g_fallback_boot_epoch = 1735689600UL; // 2025-01-01 00:00:00 UTC
+uint32_t g_fallback_boot_epoch = 1735732800UL; // 2025-01-01 12:00:00 VET local
 
 constexpr char AUDIT_LOG_PATH[] = "/audit_log.csv";
+constexpr char AUDIT_BAK_PATH[] = "/audit_log.bak";
+
+void initLogHeader() {
+    File f = LittleFS.open(AUDIT_LOG_PATH, FILE_WRITE);
+    if (f) {
+        f.println("epoch_local,event_type,detail,liters");
+        f.close();
+    }
+}
 } // namespace
 
 void begin() {
@@ -32,30 +43,25 @@ void begin() {
     if (!g_fs_ok) {
         Serial.println("[STORAGE] ADVERTENCIA: Fallo al montar LittleFS.");
     } else if (!LittleFS.exists(AUDIT_LOG_PATH)) {
-        File f = LittleFS.open(AUDIT_LOG_PATH, FILE_WRITE);
-        if (f) {
-            f.println("epoch_utc,event_type,detail,liters");
-            f.close();
-        }
+        initLogHeader();
     }
 
 #if !SIMULATION_MODE
     Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
     g_rtc_ok = g_rtc.begin();
     if (g_rtc_ok && g_rtc.lostPower()) {
-        Serial.println("[RTC] DS3231 perdio bateria, ajustando a fecha de compilacion.");
+        Serial.println("[RTC] DS3231 perdio bateria, ajustando a hora local Caracas.");
         g_rtc.adjust(DateTime(F(__DATE__), F(__TIME__)));
     }
 #else
     g_rtc_ok = true;
 #endif
 
-    // Verificar si el apagado anterior fue abrupto (corte electrico)
     g_prefs.begin("irr_state", false);
     bool unclean_shutdown = g_prefs.getBool("power_flag", false);
     if (unclean_shutdown) {
         appendAuditLog(getEpochNow(), "POWER_RECOVERY", "Recuperacion automatica tras corte electrico", 0.0f);
-        Serial.println("[STORAGE] Corte electrico detectado en reinicio anterior. Estado restaurado.");
+        Serial.println("[STORAGE] Corte electrico detectado en reinicio previo. Estado NVS restaurado.");
     }
     g_prefs.putBool("power_flag", true);
     g_prefs.end();
@@ -77,22 +83,23 @@ bool isRtcHealthy() {
 void loadConfig(AgronomicConfig& cfg) {
     g_prefs.begin("irr_cfg", true);
     String crop = g_prefs.getString("crop", "Cilantro (Coriandrum sativum)");
-    strncpy(cfg.crop_name, crop.c_str(), sizeof(cfg.crop_name) - 1);
-    cfg.crop_name[sizeof(cfg.crop_name) - 1] = '\0';
+    snprintf(cfg.crop_name, sizeof(cfg.crop_name), "%s", crop.c_str());
 
     cfg.soil_opt_min       = g_prefs.getFloat("opt_min", DEFAULT_SOIL_OPT_MIN);
     cfg.soil_opt_max       = g_prefs.getFloat("opt_max", DEFAULT_SOIL_OPT_MAX);
     cfg.soil_critical      = g_prefs.getFloat("critical", DEFAULT_SOIL_CRITICAL);
     cfg.hysteresis_pct     = g_prefs.getFloat("hyst", DEFAULT_HYSTERESIS);
     cfg.drip_flow_l_min    = g_prefs.getFloat("flow", DEFAULT_FLOW_L_MIN);
+    cfg.bed_area_m2        = g_prefs.getFloat("area_m2", DEFAULT_BED_AREA_M2);
+    cfg.root_depth_cm      = g_prefs.getFloat("depth_cm", DEFAULT_ROOT_DEPTH_CM);
     cfg.max_irrigation_sec = g_prefs.getULong("max_s", DEFAULT_MAX_IRR_S);
     cfg.adc_dry            = g_prefs.getInt("adc_dry", DEFAULT_ADC_DRY);
     cfg.adc_wet            = g_prefs.getInt("adc_wet", DEFAULT_ADC_WET);
     cfg.mode               = static_cast<OperatingMode>(g_prefs.getUChar("mode", 0));
     g_prefs.end();
 
-    Serial.printf("[STORAGE] Configuracion cargada -> Cultivo: %s | Opt: %.1f-%.1f%% | Crit: %.1f%%\n",
-                  cfg.crop_name, cfg.soil_opt_min, cfg.soil_opt_max, cfg.soil_critical);
+    Serial.printf("[STORAGE] Config NVS -> Cultivo: %s | Opt: %.1f-%.1f%% | Cama: %.1f m2\n",
+                  cfg.crop_name, cfg.soil_opt_min, cfg.soil_opt_max, cfg.bed_area_m2);
 }
 
 void saveConfig(const AgronomicConfig& cfg) {
@@ -103,6 +110,8 @@ void saveConfig(const AgronomicConfig& cfg) {
     g_prefs.putFloat("critical", cfg.soil_critical);
     g_prefs.putFloat("hyst", cfg.hysteresis_pct);
     g_prefs.putFloat("flow", cfg.drip_flow_l_min);
+    g_prefs.putFloat("area_m2", cfg.bed_area_m2);
+    g_prefs.putFloat("depth_cm", cfg.root_depth_cm);
     g_prefs.putULong("max_s", cfg.max_irrigation_sec);
     g_prefs.putInt("adc_dry", cfg.adc_dry);
     g_prefs.putInt("adc_wet", cfg.adc_wet);
@@ -130,10 +139,36 @@ void loadRuntimeState(float& total_liters, uint32_t& last_irr_epoch) {
 
 void appendAuditLog(uint32_t epoch, const char* event_type, const char* detail, float liters) {
     if (!g_fs_ok) return;
+
+    // Rotacion automatica al superar 128 KB para evitar saturar LittleFS
+    if (LittleFS.exists(AUDIT_LOG_PATH)) {
+        File chk = LittleFS.open(AUDIT_LOG_PATH, FILE_READ);
+        if (chk) {
+            size_t sz = chk.size();
+            chk.close();
+            if (sz >= MAX_AUDIT_LOG_BYTES) {
+                if (LittleFS.exists(AUDIT_BAK_PATH)) {
+                    LittleFS.remove(AUDIT_BAK_PATH);
+                }
+                LittleFS.rename(AUDIT_LOG_PATH, AUDIT_BAK_PATH);
+                initLogHeader();
+                Serial.println("[STORAGE] Bitacora LittleFS rotada a /audit_log.bak (128 KB).");
+            }
+        }
+    }
+
     File f = LittleFS.open(AUDIT_LOG_PATH, FILE_APPEND);
     if (!f) return;
+    // Sanitizar comillas o caracteres de formula CSV iniciales
+    char safe_detail[96];
+    const char* prefix = (detail && (detail[0] == '=' || detail[0] == '+' || detail[0] == '-' || detail[0] == '@')) ? "'" : "";
+    snprintf(safe_detail, sizeof(safe_detail), "%s%s", prefix, detail ? detail : "");
+    for (size_t i = 0; safe_detail[i] != '\0'; ++i) {
+        if (safe_detail[i] == '"') safe_detail[i] = '\'';
+    }
+
     f.printf("%lu,%s,\"%s\",%.3f\n",
-             static_cast<unsigned long>(epoch), event_type, detail, liters);
+             static_cast<unsigned long>(epoch), event_type, safe_detail, liters);
     f.close();
 }
 
@@ -144,7 +179,6 @@ String readRecentLogsJson(size_t max_lines) {
     File f = LittleFS.open(AUDIT_LOG_PATH, FILE_READ);
     if (!f) return "[]";
 
-    // Leer lineas (saltar encabezado)
     String lines[60];
     size_t cap = (max_lines > 60) ? 60 : max_lines;
     size_t count = 0;
@@ -168,7 +202,9 @@ String readRecentLogsJson(size_t max_lines) {
     size_t start = (count < cap) ? 0 : (count % cap);
     for (size_t i = 0; i < total; ++i) {
         if (i > 0) json += ",";
-        json += "\"" + lines[(start + i) % cap] + "\"";
+        String escaped = lines[(start + i) % cap];
+        escaped.replace("\"", "\\\"");
+        json += "\"" + escaped + "\"";
     }
     json += "]";
     return json;

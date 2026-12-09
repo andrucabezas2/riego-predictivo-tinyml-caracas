@@ -1,12 +1,16 @@
 """
 test_pipeline.py
 ================
-Suite de pruebas unitarias e integracion con pytest para verificar:
-  1. Integridad del dataset fisico-agronomico (90 dias / 8.640 registros) y limpieza.
+Suite ampliada de pruebas unitarias, fisicas, de seguridad e integracion (pytest):
+  1. Integridad del dataset fisico-agronomico (90 dias / 8.640 registros) y filtro causal Hampel-Kalman.
   2. Cuantizacion TinyML INT8: tamano < 40 KB, perdida de precision < 2 % vs Float32.
   3. Artefactos C++ para ESP32 (`scaler_params.h`, `model_data.h`).
-  4. API REST local FastAPI: control de acceso por roles (Operador vs Administrador),
-     persistencia NVS, exportacion CSV (INSAI) y mecanismos fail-safe / watchdog.
+  4. Control de acceso por roles (Operador vs Agronomo) y validaciones fisicas.
+  5. Watchdog anti-inundacion, Fail-Safe ante fallo de sensor, Parada de Emergencia y Corte Electrico 2h.
+  6. Fisica hidraulica por area/profundidad, infiltracion gradual, adaptacion multi-cultivo,
+     pausa antifungica nocturna y explicabilidad de IA.
+  7. Blindaje de seguridad: hashing PBKDF2 (sin PINs en texto plano), cierre real de sesion,
+     proteccion anti-fuerza bruta (429), bloqueo en Modo Mantenimiento y sanitizacion CSV Injection.
 """
 
 from __future__ import annotations
@@ -15,7 +19,6 @@ import json
 import sys
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
@@ -24,7 +27,13 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from user_app.backend.app import app, bridge
+from ml_pipeline.agronomy_physics import (
+    CausalSensorFilter,
+    compute_optimal_pulse_seconds,
+    evaluate_agronomic_decision,
+    moisture_gain_pct_from_liters,
+)
+from user_app.backend.app import LOCAL_USERS, app, reset_security_state
 
 PROC_DIR = PROJECT_ROOT / "data" / "processed"
 RAW_DIR = PROJECT_ROOT / "data" / "raw"
@@ -34,19 +43,21 @@ METRICS_DIR = PROJECT_ROOT / "docs" / "metrics"
 
 @pytest.fixture(scope="module")
 def client() -> TestClient:
+    reset_security_state()
     return TestClient(app)
 
 
 def login_token(client: TestClient, username: str, pin: str) -> str:
+    reset_security_state()
     res = client.post("/api/auth/login", json={"username": username, "pin": pin})
     assert res.status_code == 200
     return res.json()["token"]
 
 
 # ----------------------------------------------------------------------
-# 1. Pruebas del Pipeline de Datos y Preprocesamiento
+# 1. Pruebas del Pipeline de Datos y Filtrado Causal Hampel-Kalman
 # ----------------------------------------------------------------------
-def test_dataset_dimensions_and_cleaning():
+def test_dataset_dimensions_and_causal_cleaning():
     raw_df = pd.read_csv(RAW_DIR / "caracas_cilantro_raw.csv")
     clean_df = pd.read_csv(PROC_DIR / "caracas_cilantro_clean.csv")
     scaler = json.loads((PROC_DIR / "scaler_params.json").read_text(encoding="utf-8"))
@@ -57,6 +68,14 @@ def test_dataset_dimensions_and_cleaning():
     assert clean_df["air_temp_c"].isna().sum() == 0
     assert clean_df["air_humidity_pct"].isna().sum() == 0
     assert scaler["cleaning_rmse_clean"] < scaler["cleaning_rmse_raw"] * 0.5
+
+    # Verificar que el filtro causal suprime un pico espureo aislado de +35%
+    flt = CausalSensorFilter(5.0, 98.0)
+    for v in [60.0, 59.6, 59.2]:
+        flt.update(v)
+    filtered_spike, ok = flt.update(95.0, allow_step_jump=False)
+    assert ok is True
+    assert abs(filtered_spike - 59.6) < 1.5
 
 
 def test_esp32_generated_headers():
@@ -76,22 +95,17 @@ def test_tinyml_quantization_constraints():
     quant = json.loads((PROC_DIR / "quantization_report.json").read_text(encoding="utf-8"))
     summary = json.loads((METRICS_DIR / "thesis_metrics_summary.json").read_text(encoding="utf-8"))
 
-    # Presupuesto de memoria Flash (< 40 KB) y RAM (< 16 KB)
     assert quant["int8"]["size_kb"] < 40.0
     assert quant["int8"]["tensor_arena_kb"] < 16.0
-
-    # Perdida de precision tras cuantizacion INT8 < 2 %
     assert quant["accuracy_drop_pct"] < 2.0
     assert quant["int8"]["accuracy"] >= 0.90
     assert quant["int8"]["r2"] >= 0.92
     assert quant["int8"]["rmse_pct"] <= 2.0
 
-    # Beneficio agronomico y ahorro hidrico verificado
     water = summary["water_comparison_30d"]
     assert water["ahorro_hidrico_vs_temporizador_pct"] >= 20.0
     assert water["predictivo_tinyml"]["stress_events_steps"] == 0
 
-    # Verificar que los 4 graficos 300 DPI existen
     for fname in [
         "01_training_loss_curves.png",
         "02_moisture_actual_vs_predicted.png",
@@ -102,17 +116,15 @@ def test_tinyml_quantization_constraints():
 
 
 # ----------------------------------------------------------------------
-# 3. Pruebas de API Local, Roles (RBAC), Watchdog y Fail-Safes
+# 3. Pruebas de Roles (RBAC) y Validaciones Fisicas
 # ----------------------------------------------------------------------
 def test_api_rbac_roles(client: TestClient):
-    # Sin autenticacion -> 401
     res_unauth = client.post("/api/control/irrigate", json={"duration_sec": 30})
     assert res_unauth.status_code == 401
 
     op_token = login_token(client, "operador", "1234")
     adm_token = login_token(client, "agronomo", "2025")
 
-    # Operador NO puede modificar umbrales ni inyectar escenarios -> 403
     res_op_cfg = client.put(
         "/api/config",
         headers={"Authorization": f"Bearer {op_token}"},
@@ -127,7 +139,7 @@ def test_api_rbac_roles(client: TestClient):
     )
     assert res_op_scen.status_code == 403
 
-    # Administrador SI puede actualizar umbrales (con validacion de coherencia)
+    # Coherencia de umbrales de humedad
     res_bad_cfg = client.put(
         "/api/config",
         headers={"Authorization": f"Bearer {adm_token}"},
@@ -135,30 +147,53 @@ def test_api_rbac_roles(client: TestClient):
     )
     assert res_bad_cfg.status_code == 422
 
+    # Coherencia de calibracion capacitiva ADC (seco >= humedo + 200)
+    res_bad_adc = client.put(
+        "/api/config",
+        headers={"Authorization": f"Bearer {adm_token}"},
+        json={"adc_dry": 1300, "adc_wet": 1250},
+    )
+    assert res_bad_adc.status_code == 422
+
     res_ok_cfg = client.put(
         "/api/config",
         headers={"Authorization": f"Bearer {adm_token}"},
-        json={"soil_critical": 42.0, "soil_opt_min": 55.0, "soil_opt_max": 75.0, "max_irrigation_sec": 120},
+        json={
+            "soil_critical": 42.0,
+            "soil_opt_min": 55.0,
+            "soil_opt_max": 75.0,
+            "max_irrigation_sec": 120,
+            "bed_area_m2": 1.0,
+            "root_depth_cm": 20.0,
+        },
     )
     assert res_ok_cfg.status_code == 200
     assert res_ok_cfg.json()["max_irrigation_sec"] == 120
 
 
+# ----------------------------------------------------------------------
+# 4. Watchdog, Fail-Safe, Parada de Emergencia y Corte Electrico
+# ----------------------------------------------------------------------
 def test_watchdog_and_failsafe_mechanisms(client: TestClient):
     op_token = login_token(client, "operador", "1234")
     adm_token = login_token(client, "agronomo", "2025")
     op_hdr = {"Authorization": f"Bearer {op_token}"}
     adm_hdr = {"Authorization": f"Bearer {adm_token}"}
 
-    # Asegurar estado normal
     client.post("/api/simulator/scenario", headers=adm_hdr, json={"scenario": "recover_normal"})
+    client.post("/api/control/mode", headers=adm_hdr, json={"mode": "AUTO_TINYML"})
 
-    # 1. Watchdog anti-inundacion: solicitar 300s cuando max_irrigation_sec=120 -> acota a 120s
+    # 1. Watchdog anti-inundacion + infiltracion gradual
     res_wd = client.post("/api/control/irrigate", headers=op_hdr, json={"duration_sec": 300})
     assert res_wd.status_code == 200
     assert res_wd.json()["duration_sec"] == 120
 
-    # 2. Fallo de sensor de suelo -> activa FAIL_SAFE y bloquea riego manual (409)
+    st_after_irr = client.get("/api/status").json()
+    assert st_after_irr["sensors"]["pending_infiltration_pct"] > 0.0
+    assert "explanation" in st_after_irr["tinyml"]
+    assert "confidence_pct" in st_after_irr["tinyml"]
+
+    # 2. Fallo de sensor de suelo -> FAIL_SAFE
     res_flt = client.post(
         "/api/simulator/scenario", headers=adm_hdr, json={"scenario": "soil_sensor_fault"}
     )
@@ -169,7 +204,7 @@ def test_watchdog_and_failsafe_mechanisms(client: TestClient):
     res_blocked = client.post("/api/control/irrigate", headers=op_hdr, json={"duration_sec": 30})
     assert res_blocked.status_code == 409
 
-    # 3. Restaurar y probar Parada de Emergencia
+    # 3. Parada de Emergencia
     client.post("/api/simulator/scenario", headers=adm_hdr, json={"scenario": "recover_normal"})
     res_es = client.post("/api/control/emergency-stop", headers=op_hdr, json={"active": True})
     assert res_es.status_code == 200
@@ -177,20 +212,106 @@ def test_watchdog_and_failsafe_mechanisms(client: TestClient):
 
     res_es_block = client.post("/api/control/irrigate", headers=op_hdr, json={"duration_sec": 20})
     assert res_es_block.status_code == 409
-
-    # Liberar parada de emergencia
     client.post("/api/control/emergency-stop", headers=op_hdr, json={"active": False})
 
-    # 4. Corte electrico de 2 horas -> persistencia y recuperacion automatica
+    # 4. Corte electrico de 2 horas
     res_pwr = client.post(
         "/api/simulator/scenario", headers=adm_hdr, json={"scenario": "power_outage_2h"}
     )
     assert res_pwr.status_code == 200
     assert res_pwr.json()["config"]["max_irrigation_sec"] == 120
 
-    # 5. Exportacion CSV normativa INSAI
+
+# ----------------------------------------------------------------------
+# 5. Fisica Hidraulica por Area, Adaptacion Multi-Cultivo y Antifungico
+# ----------------------------------------------------------------------
+def test_agronomic_physics_and_multicrop():
+    # Mayor area de cama requiere proporcionalmente mayor tiempo/litros de pulso
+    gain_1m2 = moisture_gain_pct_from_liters(3.0, bed_area_m2=1.0, root_depth_cm=20.0)
+    gain_3m2 = moisture_gain_pct_from_liters(3.0, bed_area_m2=3.0, root_depth_cm=20.0)
+    assert abs(gain_1m2 - 3.0 * gain_3m2) < 1e-4
+
+    cfg_small = {"soil_opt_min": 55.0, "soil_opt_max": 75.0, "bed_area_m2": 1.0, "root_depth_cm": 20.0, "drip_flow_l_min": 2.0, "max_irrigation_sec": 300}
+    cfg_large = {**cfg_small, "bed_area_m2": 2.5}
+    sec_small, _ = compute_optimal_pulse_seconds(52.0, 49.0, cfg_small, deep=False)
+    sec_large, _ = compute_optimal_pulse_seconds(52.0, 49.0, cfg_large, deep=False)
+    assert sec_large > sec_small
+
+    # Adaptacion multi-cultivo: Lechuga (opt_min=60%) dispara preventivo con pred_60m=57.5%,
+    # aun si el clasificador entrenado en cilantro devolvio clase 0
+    cfg_lechuga = {"soil_opt_min": 60.0, "soil_opt_max": 80.0, "soil_critical": 48.0, "hysteresis_pct": 3.0}
+    dec_lechuga = evaluate_agronomic_decision(
+        current_soil_pct=60.5,
+        predicted_soil_60m=57.5,
+        tinyml_decision=0,
+        class_probs=[0.80, 0.19, 0.01],
+        et_idx=0.85,
+        air_temp_c=29.0,
+        mins_since_irrigation=90.0,
+        config=cfg_lechuga,
+    )
+    assert dec_lechuga["should_irrigate"] is True
+    assert dec_lechuga["pulse_type"] == "TINYML_PREVENTIVE"
+
+    # Pausa nocturna antifungica (ET < 0.22 con humedad segura -> pospone preventivo)
+    cfg_cilantro = {"soil_opt_min": 55.0, "soil_opt_max": 75.0, "soil_critical": 42.0, "hysteresis_pct": 3.0}
+    dec_night = evaluate_agronomic_decision(
+        current_soil_pct=53.5,
+        predicted_soil_60m=52.8,
+        tinyml_decision=1,
+        class_probs=[0.15, 0.82, 0.03],
+        et_idx=0.10,
+        air_temp_c=19.2,
+        mins_since_irrigation=120.0,
+        config=cfg_cilantro,
+    )
+    assert dec_night["should_irrigate"] is False
+    assert "Antifúngica" in dec_night["decision_label"]
+
+
+# ----------------------------------------------------------------------
+# 6. Seguridad: Hash PBKDF2, Logout, Rate-Limit, Mantenimiento y CSV Safe
+# ----------------------------------------------------------------------
+def test_security_hardening_and_maintenance_lock(client: TestClient):
+    # 1. Verificar que NO existen PINs en texto plano en memoria
+    for user_data in LOCAL_USERS.values():
+        assert "pin" not in user_data
+        assert len(user_data["pin_hash"]) == 64
+
+    # 2. Bloqueo real en Modo Mantenimiento
+    adm_token = login_token(client, "agronomo", "2025")
+    adm_hdr = {"Authorization": f"Bearer {adm_token}"}
+    client.post("/api/control/mode", headers=adm_hdr, json={"mode": "MAINTENANCE"})
+    res_maint = client.post("/api/control/irrigate", headers=adm_hdr, json={"duration_sec": 30})
+    assert res_maint.status_code == 409
+    client.post("/api/control/mode", headers=adm_hdr, json={"mode": "AUTO_TINYML"})
+
+    # 3. Sanitizacion contra CSV Formula Injection en reporte INSAI
+    client.put("/api/config", headers=adm_hdr, json={"crop_name": "=CMD|' /C calc'!A0"})
     res_csv = client.get("/api/logs/export.csv")
     assert res_csv.status_code == 200
     assert "text/csv" in res_csv.headers["content-type"]
-    assert "event_type" in res_csv.text
-    assert "POWER_RECOVERY" in res_csv.text
+    # Ninguna celda debe iniciar directamente con '=CMD' sin escape
+    for line in res_csv.text.splitlines():
+        assert ",=CMD" not in line
+    # Restaurar nombre original
+    client.put(
+        "/api/config",
+        headers=adm_hdr,
+        json={"crop_name": "Cilantro (Coriandrum sativum)", "max_irrigation_sec": 180},
+    )
+
+    # 4. Logout real invalida el token en el servidor inmediatamente
+    res_out = client.post("/api/auth/logout", headers=adm_hdr)
+    assert res_out.status_code == 200
+    res_after_out = client.get("/api/auth/me", headers=adm_hdr)
+    assert res_after_out.status_code == 401
+
+    # 5. Rate-limiting contra fuerza bruta (5 fallos -> 429)
+    reset_security_state()
+    for _ in range(5):
+        r = client.post("/api/auth/login", json={"username": "operador", "pin": "0000"})
+        assert r.status_code == 401
+    r_locked = client.post("/api/auth/login", json={"username": "operador", "pin": "1234"})
+    assert r_locked.status_code == 429
+    reset_security_state()

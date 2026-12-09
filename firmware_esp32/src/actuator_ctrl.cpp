@@ -28,7 +28,7 @@ void begin() {
     writeRelayPin(false);
 
     memset(&g_status, 0, sizeof(g_status));
-    strncpy(g_status.reason, "INIT_SAFE_CLOSED", sizeof(g_status.reason) - 1);
+    snprintf(g_status.reason, sizeof(g_status.reason), "%s", "INIT_SAFE_CLOSED");
     Serial.println("[ACTUATOR] Electrovalvula inicializada en estado CERRADO seguro.");
 }
 
@@ -84,7 +84,7 @@ void stopIrrigation(const char* reason, uint32_t now_epoch) {
     g_status.active_duration_sec = 0;
     g_status.target_duration_sec = 0;
     g_status.session_liters = 0.0f;
-    strncpy(g_status.reason, reason, sizeof(g_status.reason) - 1);
+    snprintf(g_status.reason, sizeof(g_status.reason), "%s", reason);
 }
 
 void triggerEmergencyStop(uint32_t now_epoch) {

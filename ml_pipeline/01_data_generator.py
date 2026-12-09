@@ -22,9 +22,21 @@ Autor: Proyecto de Tesis - Ingenieria en Sistemas (TinyML Riego Caracas)
 from __future__ import annotations
 
 import logging
+import sys
 from pathlib import Path
 import numpy as np
 import pandas as pd
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from ml_pipeline.agronomy_physics import (
+    compute_et_index,
+    compute_solar_norm,
+    compute_vpd_kpa,
+    soil_evap_loss_per_step,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -46,39 +58,6 @@ SOIL_PREVENTIVE_THRESHOLD = 55.0
 SOIL_DEEP_THRESHOLD = 44.0
 
 RANDOM_SEED = 42
-
-
-def compute_vpd_kpa(temp_c: np.ndarray, rh_pct: np.ndarray) -> np.ndarray:
-    """Calcula el Deficit de Presion de Vapor (VPD en kPa) con ecuacion de Tetens."""
-    svp = 0.6108 * np.exp((17.27 * temp_c) / (temp_c + 237.3))
-    avp = svp * (rh_pct / 100.0)
-    return np.clip(svp - avp, 0.05, 5.0)
-
-
-def compute_et_index(
-    temp_c: np.ndarray, rh_pct: np.ndarray, solar_norm: np.ndarray
-) -> np.ndarray:
-    """
-    Calcula un indice de evapotranspiracion (ET_idx) calibrado para invernadero
-    en Caracas (0.05 en noches humedas hasta ~1.45 en mediodias secos calurosos).
-    """
-    vpd = compute_vpd_kpa(temp_c, rh_pct)
-    # Coeficiente de cultivo Kc promedio de Coriandrum sativum ~ 1.05
-    kc_cilantro = 1.05
-    et_idx = kc_cilantro * (0.48 * solar_norm + 0.34 * vpd + 0.012 * np.maximum(temp_c - 15.0, 0.0))
-    return np.clip(et_idx, 0.04, 1.60)
-
-
-def soil_evap_loss_per_step(soil_pct: float, et_idx: float) -> float:
-    """
-    Perdida de humedad volumetrica del sustrato (%) en un paso de 15 minutos.
-    Incluye factor de disponibilidad hidrica y drenaje gravitacional por encima
-    de capacidad de campo (~76 %).
-    """
-    availability = np.clip((soil_pct - 20.0) / 55.0, 0.25, 1.25)
-    et_loss = 0.88 * et_idx * availability
-    drainage = 0.22 * max(0.0, soil_pct - 76.0)
-    return float(et_loss + drainage)
 
 
 def simulate_caracas_greenhouse(seed: int = RANDOM_SEED) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -108,12 +87,9 @@ def simulate_caracas_greenhouse(seed: int = RANDOM_SEED) -> tuple[pd.DataFrame, 
     cloud_cover = np.clip(0.35 - 0.28 * synoptic_wave + rng.normal(0, 0.08, n_sim), 0.0, 0.90)
 
     # 2. Radiacion solar normalizada (Caracas ~10.5° N: amanecer ~06:15, atardecer ~18:30)
-    solar_raw = np.sin(np.pi * (hour_of_day - 6.25) / 12.25)
-    solar_norm = np.where((hour_of_day >= 6.25) & (hour_of_day <= 18.5), np.maximum(0.0, solar_raw), 0.0)
-    solar_norm = solar_norm * (1.0 - 0.65 * cloud_cover)
+    solar_norm = compute_solar_norm(hour_of_day, cloud_cover)
 
     # 3. Temperatura del aire dentro del invernadero en Caracas (18 °C - 34 °C)
-    diurnal_temp = -np.cos(2 * np.pi * (hour_of_day - 5.2) / 24.0)  # min ~05:12, max ~17:12->ajustado
     diurnal_temp = np.sin(2 * np.pi * (hour_of_day - 8.2) / 24.0)  # min ~02:12, max ~14:12
     air_temp_true = (
         25.2

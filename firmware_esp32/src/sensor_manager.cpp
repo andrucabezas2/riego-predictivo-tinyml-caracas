@@ -1,7 +1,8 @@
 /**
  * @file sensor_manager.cpp
- * @brief Lectura sincronizada de sensores, calibracion dinamica ADC, filtro de
- *        mediana + Kalman 1D y deteccion de desconexion/deriva de sensores.
+ * @brief Lectura sincronizada de sensores, calibracion dinamica ADC, filtro
+ *        Hampel causal (anillo crudo de 3 muestras) + Kalman 1D sin retardo
+ *        ante pulsos reales de riego, y deteccion de fallos de sensores.
  */
 
 #include "config.h"
@@ -16,64 +17,68 @@ static DHT g_dht(PIN_DHT_DATA, DHT22);
 namespace SensorManager {
 
 namespace {
-struct Kalman1D {
+struct CausalHampelKalman {
+    float raw_ring[3] = {60.0f, 60.0f, 60.0f};
     float x = 60.0f;
-    float p = 2.0f;
-    float q = 0.08f; // Ruido de proceso
-    float r = 0.65f; // Ruido de medicion
+    float p = 1.0f;
+    float q = 0.14f;
+    float r = 0.35f;
+    float spike_thresh = 5.0f;
     bool initialized = false;
 
-    float update(float z) {
+    static float median3(float a, float b, float c) {
+        if (a > b) { float t = a; a = b; b = t; }
+        if (b > c) { b = c; }
+        return (a > b) ? a : b;
+    }
+
+    float update(float val, bool allow_step_jump) {
         if (!initialized) {
-            x = z;
+            x = val;
+            raw_ring[0] = raw_ring[1] = raw_ring[2] = val;
             initialized = true;
+            return x;
+        }
+        if (allow_step_jump && (val - x) > 3.0f && (val - x) < 32.0f) {
+            raw_ring[0] = raw_ring[1] = raw_ring[2] = val;
+            x = val;
+            p = 0.5f;
+            return x;
+        }
+        raw_ring[0] = raw_ring[1];
+        raw_ring[1] = raw_ring[2];
+        raw_ring[2] = val;
+
+        float med = median3(raw_ring[0], raw_ring[1], raw_ring[2]);
+        float eff = (fabsf(val - med) > spike_thresh) ? med : val;
+
+        if (fabsf(eff - x) > spike_thresh) {
+            x = eff;
+            p = 0.5f;
             return x;
         }
         p += q;
         float k = p / (p + r);
-        x += k * (z - x);
+        x += k * (eff - x);
         p *= (1.0f - k);
         return x;
     }
 };
 
-constexpr int MEDIAN_WIN = 5;
-float g_soil_ring[MEDIAN_WIN] = {0};
-int   g_ring_count = 0;
-int   g_ring_idx   = 0;
-
-Kalman1D g_soil_kalman;
-uint8_t  g_fault_streak = 0;
-bool     g_sim_soil_fault = false;
-bool     g_sim_env_fault  = false;
-float    g_sim_soil_state = 63.0f;
-
-float medianOfArray(const float* arr, int n) {
-    float tmp[MEDIAN_WIN];
-    for (int i = 0; i < n; ++i) tmp[i] = arr[i];
-    // Insertion sort (n <= 5, O(1) en ESP32)
-    for (int i = 1; i < n; ++i) {
-        float key = tmp[i];
-        int j = i - 1;
-        while (j >= 0 && tmp[j] > key) {
-            tmp[j + 1] = tmp[j];
-            --j;
-        }
-        tmp[j + 1] = key;
-    }
-    return tmp[n / 2];
-}
+CausalHampelKalman g_soil_filter;
+uint8_t g_fault_streak    = 0;
+bool    g_sim_soil_fault  = false;
+bool    g_sim_env_fault   = false;
+float   g_sim_soil_state  = 63.0f;
 
 float computeVpdKpa(float temp_c, float rh_pct) {
     float svp = 0.6108f * expf((17.27f * temp_c) / (temp_c + 237.3f));
     float avp = svp * (rh_pct / 100.0f);
-    float vpd = svp - avp;
-    return fmaxf(0.05f, fminf(5.0f, vpd));
+    return fmaxf(0.05f, fminf(5.0f, svp - avp));
 }
 
-float computeEtIndex(float temp_c, float rh_pct, uint32_t epoch_utc) {
-    // Estimar hora local Caracas (UTC-4)
-    float hour_local = fmodf(((epoch_utc % 86400UL) / 3600.0f) + 20.0f, 24.0f);
+float computeEtIndex(float temp_c, float rh_pct, uint32_t epoch_val) {
+    float hour_local = epochToLocalHourCaracas(epoch_val);
     float solar_norm = 0.0f;
     if (hour_local >= 6.25f && hour_local <= 18.5f) {
         solar_norm = fmaxf(0.0f, sinf(PI * (hour_local - 6.25f) / 12.25f));
@@ -90,10 +95,8 @@ void begin() {
     pinMode(PIN_SOIL_ADC, INPUT);
     g_dht.begin();
 #endif
-    g_ring_count = 0;
-    g_ring_idx = 0;
     g_fault_streak = 0;
-    Serial.println("[SENSOR] Modulo de sensores inicializado.");
+    Serial.println("[SENSOR] Modulo de sensores inicializado (Filtro Hampel-Kalman causal).");
 }
 
 void injectFault(bool soil_fault, bool env_fault) {
@@ -105,7 +108,7 @@ uint8_t consecutiveFaultCount() {
     return g_fault_streak;
 }
 
-SensorReading readSynchronized(const AgronomicConfig& cfg, uint32_t now_epoch) {
+SensorReading readSynchronized(const AgronomicConfig& cfg, uint32_t now_epoch, bool recent_irrigation) {
     SensorReading out{};
     out.epoch_utc = now_epoch;
 
@@ -115,14 +118,12 @@ SensorReading readSynchronized(const AgronomicConfig& cfg, uint32_t now_epoch) {
     int   adc_val = 0;
 
 #if SIMULATION_MODE
-    // Simulacion fisica local de microclima de Caracas para pruebas sin hardware
-    float hour_local = fmodf(((now_epoch % 86400UL) / 3600.0f) + 20.0f, 24.0f);
+    float hour_local = epochToLocalHourCaracas(now_epoch);
     float diurnal = sinf(2.0f * PI * (hour_local - 8.2f) / 24.0f);
     raw_temp = g_sim_env_fault ? NAN : (25.5f + 5.5f * diurnal + (random(-20, 21) / 100.0f));
     raw_hum  = g_sim_env_fault ? NAN : (70.0f - 15.0f * diurnal + (random(-50, 51) / 100.0f));
 
     if (!g_sim_soil_fault) {
-        // Dinamica simple de secado + recarga cuando la valvula esta abierta
         ActuatorStatus act = ActuatorCtrl::getStatus();
         if (act.valve_open) {
             g_sim_soil_state = fminf(78.0f, g_sim_soil_state + 2.5f);
@@ -130,15 +131,13 @@ SensorReading readSynchronized(const AgronomicConfig& cfg, uint32_t now_epoch) {
             g_sim_soil_state = fmaxf(28.0f, g_sim_soil_state - 0.65f);
         }
         raw_soil_pct = g_sim_soil_state + (random(-35, 36) / 100.0f);
-        adc_val = static_cast<int>(
-            cfg.adc_dry - (raw_soil_pct / 100.0f) * (cfg.adc_dry - cfg.adc_wet)
-        );
+        int span = (cfg.adc_dry - cfg.adc_wet) >= MIN_ADC_CALIB_SPAN ? (cfg.adc_dry - cfg.adc_wet) : MIN_ADC_CALIB_SPAN;
+        adc_val = static_cast<int>(cfg.adc_dry - (raw_soil_pct / 100.0f) * span);
     } else {
-        adc_val = 4095; // Circuito abierto simulado
+        adc_val = 4095;
         raw_soil_pct = -5.0f;
     }
 #else
-    // Promedio de 5 lecturas rapidas ADC para mitigar ruido electrico
     long adc_sum = 0;
     for (int i = 0; i < 5; ++i) {
         adc_sum += analogRead(PIN_SOIL_ADC);
@@ -146,8 +145,7 @@ SensorReading readSynchronized(const AgronomicConfig& cfg, uint32_t now_epoch) {
     }
     adc_val = static_cast<int>(adc_sum / 5);
 
-    // Deteccion de cortocircuito (ADC ~ 0) o cable desconectado (ADC ~ 4095)
-    if (adc_val > 50 && adc_val < 4040 && cfg.adc_dry != cfg.adc_wet) {
+    if (adc_val > 50 && adc_val < 4040 && (cfg.adc_dry - cfg.adc_wet) >= MIN_ADC_CALIB_SPAN) {
         raw_soil_pct = 100.0f * static_cast<float>(cfg.adc_dry - adc_val) /
                        static_cast<float>(cfg.adc_dry - cfg.adc_wet);
     }
@@ -164,12 +162,7 @@ SensorReading readSynchronized(const AgronomicConfig& cfg, uint32_t now_epoch) {
                          raw_hum >= VALID_HUM_MIN && raw_hum <= VALID_HUM_MAX;
 
     if (out.soil_sensor_ok) {
-        // Filtro de mediana movil + filtro Kalman 1D
-        g_soil_ring[g_ring_idx] = raw_soil_pct;
-        g_ring_idx = (g_ring_idx + 1) % MEDIAN_WIN;
-        if (g_ring_count < MEDIAN_WIN) g_ring_count++;
-        float med_soil = medianOfArray(g_soil_ring, g_ring_count);
-        out.soil_moisture_pct = g_soil_kalman.update(med_soil);
+        out.soil_moisture_pct = g_soil_filter.update(raw_soil_pct, recent_irrigation);
     } else {
         out.soil_moisture_pct = NAN;
     }
@@ -187,8 +180,8 @@ SensorReading readSynchronized(const AgronomicConfig& cfg, uint32_t now_epoch) {
     out.valid = out.soil_sensor_ok && out.env_sensor_ok;
     if (out.valid) {
         g_fault_streak = 0;
-    } else {
-        if (g_fault_streak < 255) g_fault_streak++;
+    } else if (g_fault_streak < 255) {
+        g_fault_streak++;
     }
     return out;
 }

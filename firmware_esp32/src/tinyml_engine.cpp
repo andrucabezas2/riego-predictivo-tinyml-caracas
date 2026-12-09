@@ -103,7 +103,7 @@ bool pushReading(const SensorReading& r, float time_since_irr_min) {
     }
     int slot = (g_window_filled < TINYML_WINDOW_SIZE) ? g_window_filled++ : (TINYML_WINDOW_SIZE - 1);
 
-    float hour_local = fmodf(((r.epoch_utc % 86400UL) / 3600.0f) + 20.0f, 24.0f);
+    float hour_local = epochToLocalHourCaracas(r.epoch_utc);
     float h_sin = sinf(2.0f * PI * hour_local / 24.0f);
     float h_cos = cosf(2.0f * PI * hour_local / 24.0f);
 

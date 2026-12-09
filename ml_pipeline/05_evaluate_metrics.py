@@ -39,8 +39,13 @@ from sklearn.metrics import (
     r2_score,
 )
 
-# Importar funciones fisicas del generador para coherencia agronomica
-import importlib.util
+import sys
+
+PROJECT_ROOT_MOD = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT_MOD) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT_MOD))
+
+from ml_pipeline.agronomy_physics import soil_evap_loss_per_step
 
 logging.basicConfig(
     level=logging.INFO,
@@ -59,13 +64,8 @@ plt.rcParams.update(
 )
 
 
-def load_evap_function(project_root: Path):
-    spec = importlib.util.spec_from_file_location(
-        "data_gen", project_root / "ml_pipeline" / "01_data_generator.py"
-    )
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod.soil_evap_loss_per_step
+def load_evap_function(_project_root: Path):
+    return soil_evap_loss_per_step
 
 
 def evaluate_int8_on_test(

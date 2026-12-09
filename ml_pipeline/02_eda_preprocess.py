@@ -18,9 +18,20 @@ from __future__ import annotations
 
 import json
 import logging
+import sys
 from pathlib import Path
 import numpy as np
 import pandas as pd
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from ml_pipeline.agronomy_physics import (
+    CausalSensorFilter,
+    compute_et_index,
+    compute_solar_norm,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -50,41 +61,76 @@ PHYSICAL_BOUNDS = {
 
 def clean_sensor_series(df_raw: pd.DataFrame) -> pd.DataFrame:
     """
-    Aplica descarte de valores fuera de rango fisico, filtro de mediana movil
-    para picos espureos e interpolacion acotada para perdida de paquetes.
+    Aplica filtrado 100 % CAUSAL (sin muestras futuras t+1) identico al ejecutado
+    en tiempo real por el ESP32 y el emulador:
+      1. Descarte de valores fuera de rango fisico.
+      2. Rechazo causal de picos espureos contra mediana de historial pasado + Kalman 1D.
+      3. Recalculo causal de evapotranspiracion (ET_idx) sobre senales limpias.
     """
     df = df_raw.copy()
     df["timestamp"] = pd.to_datetime(df["timestamp"])
 
-    # 1. Marcar lecturas fisicamente imposibles como NaN
-    for col, (low, high) in PHYSICAL_BOUNDS.items():
-        invalid = (df[col] < low) | (df[col] > high)
-        if invalid.any():
-            df.loc[invalid, col] = np.nan
+    soil_filter = CausalSensorFilter(
+        low_bound=PHYSICAL_BOUNDS["soil_moisture_pct"][0],
+        high_bound=PHYSICAL_BOUNDS["soil_moisture_pct"][1],
+        spike_threshold=6.5,
+        q=0.08,
+        r=0.45,
+    )
+    temp_filter = CausalSensorFilter(
+        low_bound=PHYSICAL_BOUNDS["air_temp_c"][0],
+        high_bound=PHYSICAL_BOUNDS["air_temp_c"][1],
+        spike_threshold=4.5,
+        q=0.06,
+        r=0.35,
+    )
+    hum_filter = CausalSensorFilter(
+        low_bound=PHYSICAL_BOUNDS["air_humidity_pct"][0],
+        high_bound=PHYSICAL_BOUNDS["air_humidity_pct"][1],
+        spike_threshold=7.0,
+        q=0.10,
+        r=0.55,
+    )
 
-    # 2. Deteccion y supresion de picos espureos aislados (preservando pulsos reales de riego)
-    for col in ["soil_moisture_pct", "air_temp_c", "air_humidity_pct"]:
-        prev_val = df[col].shift(1)
-        next_val = df[col].shift(-1)
-        neighbor_avg = 0.5 * (prev_val + next_val)
-        threshold = 6.0 if col == "soil_moisture_pct" else 4.5
-        # Un pico espureo se desvia bruscamente TANTO del paso anterior como del posterior
-        is_spike = (
-            ((df[col] - prev_val).abs() > threshold)
-            & ((df[col] - next_val).abs() > threshold)
-        )
-        df.loc[is_spike, col] = neighbor_avg[is_spike]
+    raw_soil = df["soil_moisture_pct"].to_numpy(dtype=np.float64)
+    raw_temp = df["air_temp_c"].to_numpy(dtype=np.float64)
+    raw_hum = df["air_humidity_pct"].to_numpy(dtype=np.float64)
+    t_since = df["time_since_last_irrigation_min"].to_numpy(dtype=np.float64)
 
-    # 3. Interpolacion lineal acotada (max 4 muestras = 1 hora) + ffill/bfill de seguridad
-    for col in ["soil_moisture_pct", "air_temp_c", "air_humidity_pct", "evapotranspiration_idx"]:
-        df[col] = df[col].interpolate(method="linear", limit=4).ffill().bfill()
+    clean_soil = np.zeros_like(raw_soil)
+    clean_temp = np.zeros_like(raw_temp)
+    clean_hum = np.zeros_like(raw_hum)
 
-    # 4. Suavizado ligero EMA/mediana respetando saltos reales de riego (t_since_irr == 0)
-    for col in ["air_temp_c", "air_humidity_pct"]:
-        df[col] = df[col].rolling(window=3, min_periods=1).median()
+    # Semillas iniciales seguras si la muestra 0 fuera NaN
+    defaults = (64.0, 25.0, 70.0)
+    for i in range(len(df)):
+        # Permitir escalon positivo si hubo riego en este paso o el inmediatamente anterior (si hubo NaN en t=0)
+        just_irrigated = t_since[i] <= 15.0
+        s_val, s_ok = soil_filter.update(raw_soil[i], allow_step_jump=just_irrigated)
+        t_val, t_ok = temp_filter.update(raw_temp[i], allow_step_jump=False)
+        h_val, h_ok = hum_filter.update(raw_hum[i], allow_step_jump=False)
 
-    # 5. Ingenieria de caracteristicas ciclicas (hora del dia)
+        clean_soil[i] = s_val if s_ok else (clean_soil[i - 1] if i > 0 else defaults[0])
+        clean_temp[i] = t_val if t_ok else (clean_temp[i - 1] if i > 0 else defaults[1])
+        clean_hum[i] = h_val if h_ok else (clean_hum[i - 1] if i > 0 else defaults[2])
+
+    df["soil_moisture_pct"] = np.round(clean_soil, 3)
+    df["air_temp_c"] = np.round(clean_temp, 3)
+    df["air_humidity_pct"] = np.round(clean_hum, 3)
+
     hour_float = df["timestamp"].dt.hour + df["timestamp"].dt.minute / 60.0
+    # Reconstruir ET_idx causalmente donde faltaba o habia pico termico
+    et_raw = df["evapotranspiration_idx"].to_numpy(dtype=np.float64)
+    solar_est = compute_solar_norm(hour_float.to_numpy(), cloud_cover=0.25)
+    et_fallback = compute_et_index(clean_temp, clean_hum, solar_est)
+    invalid_et = (
+        np.isnan(et_raw)
+        | (et_raw < PHYSICAL_BOUNDS["evapotranspiration_idx"][0])
+        | (et_raw > PHYSICAL_BOUNDS["evapotranspiration_idx"][1])
+    )
+    et_clean = np.where(invalid_et, et_fallback, et_raw)
+    df["evapotranspiration_idx"] = np.round(et_clean, 4)
+
     df["hour_sin"] = np.sin(2.0 * np.pi * hour_float / 24.0)
     df["hour_cos"] = np.cos(2.0 * np.pi * hour_float / 24.0)
 

@@ -21,11 +21,11 @@ constexpr int TINYML_NUM_CLASSES = 3;
 // 6: hour_cos
 
 static const float FEATURE_MEAN[TINYML_NUM_FEATURES] = {
-    56.727940f, 25.589544f, 73.434547f, 0.622365f, 452.666260f, 0.000016f, -0.000494f
+    57.365173f, 25.591501f, 73.431763f, 0.622521f, 452.666260f, 0.000016f, -0.000494f
 };
 
 static const float FEATURE_STD[TINYML_NUM_FEATURES] = {
-    6.723159f, 4.539226f, 12.243617f, 0.437799f, 332.124390f, 0.707279f, 0.706944f
+    6.686391f, 4.484194f, 12.114762f, 0.437575f, 332.124390f, 0.707279f, 0.706944f
 };
 
 // Parametros para desnormalizar la salida de regresion (humedad proyectada a +60 min)
