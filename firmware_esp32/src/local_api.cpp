@@ -8,6 +8,7 @@
 
 #include "config.h"
 #include "system_types.h"
+#include <LittleFS.h>
 #include <WiFi.h>
 #include <ESPAsyncWebServer.h>
 #include <ArduinoJson.h>
@@ -152,6 +153,8 @@ void begin(AgronomicConfig* cfg_ptr, SensorReading* last_reading_ptr,
         ActuatorStatus act = ActuatorCtrl::getStatus();
 
         doc["epoch_utc"]    = g_read ? g_read->epoch_utc : StorageRTC::getEpochNow();
+        doc["device_mode"]  = "esp32_production";
+        doc["demo_mode"]    = false;
         doc["fsm_state"]    = g_state ? fsmStateName(*g_state) : "UNKNOWN";
         doc["mode"]         = g_cfg ? modeName(g_cfg->mode) : "UNKNOWN";
         doc["offline_mode"] = true;
@@ -342,8 +345,88 @@ void begin(AgronomicConfig* cfg_ptr, SensorReading* last_reading_ptr,
         req->send(200, "application/json", StorageRTC::readRecentLogsJson(40));
     });
 
+    // GET /api/logs/export.csv -> Bitacora INSAI directa desde LittleFS
+    g_server.on("/api/logs/export.csv", HTTP_GET, [](AsyncWebServerRequest* req) {
+        if (LittleFS.exists("/audit_log.csv")) {
+            req->send(LittleFS, "/audit_log.csv", "text/csv", true);
+        } else {
+            req->send(404, "application/json", "{\"detail\":\"Bitacora no encontrada\"}");
+        }
+    });
+
+    // GET /api/telemetry/export.csv -> Dataset real de sensores para reentrenar en PC
+    g_server.on("/api/telemetry/export.csv", HTTP_GET, [](AsyncWebServerRequest* req) {
+        if (LittleFS.exists("/telemetry.csv")) {
+            req->send(LittleFS, "/telemetry.csv", "text/csv", true);
+        } else {
+            req->send(404, "application/json", "{\"detail\":\"Telemetria no encontrada\"}");
+        }
+    });
+
+    // POST /api/auth/login -> Compatibilidad de inicio de sesion con la PWA
+    g_server.on(
+        "/api/auth/login", HTTP_POST,
+        [](AsyncWebServerRequest* req) {},
+        nullptr,
+        [](AsyncWebServerRequest* req, uint8_t* data, size_t len, size_t, size_t) {
+            JsonDocument doc;
+            if (deserializeJson(doc, data, len) != DeserializationError::Ok) {
+                req->send(400, "application/json", "{\"detail\":\"JSON invalido\"}");
+                return;
+            }
+            const char* pin = doc["pin"] | "";
+            if (strcmp(pin, LOCAL_ADMIN_PIN) == 0) {
+                String res = String("{\"token\":\"") + LOCAL_ADMIN_PIN + "\",\"username\":\"agronomo\",\"role\":\"admin\",\"display_name\":\"Agronomo / Administrador\"}";
+                req->send(200, "application/json", res);
+            } else if (strcmp(pin, LOCAL_OPERATOR_PIN) == 0) {
+                String res = String("{\"token\":\"") + LOCAL_OPERATOR_PIN + "\",\"username\":\"operador\",\"role\":\"operador\",\"display_name\":\"Operador de Campo\"}";
+                req->send(200, "application/json", res);
+            } else {
+                req->send(401, "application/json", "{\"detail\":\"PIN incorrecto\"}");
+            }
+        }
+    );
+
+    // POST /api/model/upload?target=model|scaler -> Actualizacion Wi-Fi sin recompilar
+    g_server.on(
+        "/api/model/upload", HTTP_POST,
+        [](AsyncWebServerRequest* req) {
+            if (checkRequestRole(req) != AuthRole::ADMIN) {
+                req->send(403, "application/json", "{\"detail\":\"Requiere PIN de Agronomo\"}");
+                return;
+            }
+            String target = req->hasParam("target") ? req->getParam("target")->value() : "model";
+            bool ok = true;
+            if (target == "scaler" || target == "model") {
+                ScopedMutex lock(g_mutex);
+                ok = TinyMLEngine::reloadFromLittleFS();
+            }
+            if (ok) {
+                StorageRTC::appendAuditLog(StorageRTC::getEpochNow(), "MODEL_UPDATED", "Modelo TinyML INT8 actualizado via Wi-Fi local", 0.0f);
+                req->send(200, "application/json", "{\"status\":\"model_reloaded\"}");
+            } else {
+                req->send(500, "application/json", "{\"detail\":\"Error recargando modelo; se mantiene respaldo de fabrica\"}");
+            }
+        },
+        nullptr,
+        [](AsyncWebServerRequest* req, uint8_t* data, size_t len, size_t index, size_t total) {
+            if (checkRequestRole(req) != AuthRole::ADMIN) return;
+            String target = req->hasParam("target") ? req->getParam("target")->value() : "model";
+            const char* path = (target == "scaler") ? "/scaler.json" : "/model.tflite";
+            File f = LittleFS.open(path, index == 0 ? FILE_WRITE : FILE_APPEND);
+            if (f) {
+                f.write(data, len);
+                f.close();
+            }
+        }
+    );
+
+    // Servir la PWA directamente desde LittleFS en produccion (sin PC)
+    g_server.serveStatic("/static", LittleFS, "/static");
+    g_server.serveStatic("/", LittleFS, "/").setDefaultFile("index.html");
+
     g_server.begin();
-    Serial.println("[API] Servidor REST local blindado activo en puerto 80.");
+    Serial.println("[API] Servidor REST local + PWA LittleFS activo en puerto 80.");
 }
 
 } // namespace LocalAPI

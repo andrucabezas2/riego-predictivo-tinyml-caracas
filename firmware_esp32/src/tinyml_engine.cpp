@@ -9,7 +9,10 @@
 #include "model_data.h"
 #include "scaler_params.h"
 #include "system_types.h"
+#include <ArduinoJson.h>
+#include <LittleFS.h>
 #include <cmath>
+#include <new>
 
 #include <TensorFlowLite_ESP32.h>
 #include "tensorflow/lite/micro/all_ops_resolver.h"
@@ -21,6 +24,17 @@ namespace TinyMLEngine {
 
 namespace {
 alignas(16) uint8_t g_tensor_arena[TFLM_TENSOR_ARENA_SIZE];
+alignas(16) uint8_t g_dynamic_model_buf[40 * 1024];
+size_t              g_dynamic_model_len = 0;
+
+// Parametros de normalizacion dinamicos (por defecto los de fabrica en scaler_params.h)
+float g_feat_mean[TINYML_NUM_FEATURES];
+float g_feat_std[TINYML_NUM_FEATURES];
+float g_y_mean = TARGET_MOISTURE_MEAN;
+float g_y_std  = TARGET_MOISTURE_STD;
+bool  g_scaler_initialized = false;
+
+alignas(16) uint8_t g_interpreter_storage[sizeof(tflite::MicroInterpreter)];
 
 tflite::MicroErrorReporter g_micro_error_reporter;
 tflite::AllOpsResolver     g_resolver;
@@ -29,6 +43,71 @@ tflite::MicroInterpreter*  g_interpreter = nullptr;
 TfLiteTensor*              g_input       = nullptr;
 TfLiteTensor*              g_output_reg  = nullptr;
 TfLiteTensor*              g_output_cls  = nullptr;
+
+void loadDefaultScaler() {
+    for (int i = 0; i < TINYML_NUM_FEATURES; ++i) {
+        g_feat_mean[i] = FEATURE_MEAN[i];
+        g_feat_std[i]  = FEATURE_STD[i];
+    }
+    g_y_mean = TARGET_MOISTURE_MEAN;
+    g_y_std  = TARGET_MOISTURE_STD;
+    g_scaler_initialized = true;
+}
+
+bool tryLoadScalerFromLittleFS() {
+    if (!LittleFS.exists("/scaler.json")) return false;
+    File f = LittleFS.open("/scaler.json", FILE_READ);
+    if (!f) return false;
+    JsonDocument doc;
+    DeserializationError err = deserializeJson(doc, f);
+    f.close();
+    if (err || !doc["mean"].is<JsonArray>() || !doc["std"].is<JsonArray>()) return false;
+    if (doc["mean"].size() != TINYML_NUM_FEATURES || doc["std"].size() != TINYML_NUM_FEATURES) return false;
+    for (int i = 0; i < TINYML_NUM_FEATURES; ++i) {
+        g_feat_mean[i] = doc["mean"][i].as<float>();
+        g_feat_std[i]  = fmaxf(1e-6f, doc["std"][i].as<float>());
+    }
+    g_y_mean = doc["y_reg_mean"] | TARGET_MOISTURE_MEAN;
+    g_y_std  = fmaxf(1e-3f, doc["y_reg_std"] | TARGET_MOISTURE_STD);
+    g_scaler_initialized = true;
+    Serial.println("[TINYML] Escalador Z-Score cargado dinamicamente desde /scaler.json.");
+    return true;
+}
+
+bool initInterpreterFromBuffer(const uint8_t* model_ptr, size_t model_len, const char* source_label) {
+    const tflite::Model* candidate = tflite::GetModel(model_ptr);
+    if (!candidate || candidate->version() != TFLITE_SCHEMA_VERSION) {
+        Serial.printf("[TINYML] ERROR: Esquema TFLM incompatible en %s.\n", source_label);
+        return false;
+    }
+    g_model = candidate;
+    g_interpreter = new (g_interpreter_storage) tflite::MicroInterpreter(
+        g_model, g_resolver, g_tensor_arena, TFLM_TENSOR_ARENA_SIZE, &g_micro_error_reporter
+    );
+    if (g_interpreter->AllocateTensors() != kTfLiteOk) {
+        Serial.println("[TINYML] ERROR: AllocateTensors() fallo.");
+        return false;
+    }
+    g_input = g_interpreter->input(0);
+    g_output_reg = nullptr;
+    g_output_cls = nullptr;
+    for (size_t i = 0; i < g_interpreter->outputs_size(); ++i) {
+        TfLiteTensor* out = g_interpreter->output(i);
+        int last_dim = out->dims->data[out->dims->size - 1];
+        if (last_dim == 1) g_output_reg = out;
+        else if (last_dim == TINYML_NUM_CLASSES) g_output_cls = out;
+    }
+    if (!g_input || !g_output_reg || !g_output_cls) {
+        Serial.println("[TINYML] ERROR: Tensores de entrada/salida no encontrados.");
+        return false;
+    }
+    g_ready = true;
+    g_window_filled = 0;
+    Serial.printf("[TINYML] Modelo INT8 cargado desde %s (%u bytes, %u bytes Arena).\n",
+                  source_label, static_cast<unsigned int>(model_len),
+                  static_cast<unsigned int>(g_interpreter->arena_used_bytes()));
+    return true;
+}
 
 // Buffer circular de ventana deslizante (4 pasos x 7 caracteristicas)
 float g_window[TINYML_WINDOW_SIZE][TINYML_NUM_FEATURES];
@@ -47,47 +126,27 @@ float dequantizeInt8ToFloat(int8_t q, float scale, int32_t zero_point) {
 }
 } // namespace
 
-bool begin() {
-    g_model = tflite::GetModel(g_tinyml_model_data);
-    if (g_model->version() != TFLITE_SCHEMA_VERSION) {
-        Serial.printf("[TINYML] ERROR: Version de esquema TFLM incompatible (%lu != %d)\n",
-                      static_cast<unsigned long>(g_model->version()), TFLITE_SCHEMA_VERSION);
-        return false;
-    }
-
-    static tflite::MicroInterpreter static_interpreter(
-        g_model, g_resolver, g_tensor_arena, TFLM_TENSOR_ARENA_SIZE, &g_micro_error_reporter
-    );
-    g_interpreter = &static_interpreter;
-
-    if (g_interpreter->AllocateTensors() != kTfLiteOk) {
-        Serial.println("[TINYML] ERROR: AllocateTensors() fallo. Revisar TFLM_TENSOR_ARENA_SIZE.");
-        return false;
-    }
-
-    g_input = g_interpreter->input(0);
-
-    // Identificar automaticamente cabeza de regresion (dim=1) y clasificacion (dim=3)
-    for (size_t i = 0; i < g_interpreter->outputs_size(); ++i) {
-        TfLiteTensor* out = g_interpreter->output(i);
-        int last_dim = out->dims->data[out->dims->size - 1];
-        if (last_dim == 1) {
-            g_output_reg = out;
-        } else if (last_dim == TINYML_NUM_CLASSES) {
-            g_output_cls = out;
+bool reloadFromLittleFS() {
+    loadDefaultScaler();
+    tryLoadScalerFromLittleFS();
+    if (LittleFS.exists("/model.tflite")) {
+        File f = LittleFS.open("/model.tflite", FILE_READ);
+        if (f && f.size() > 100 && f.size() <= sizeof(g_dynamic_model_buf)) {
+            g_dynamic_model_len = f.read(g_dynamic_model_buf, f.size());
+            f.close();
+            if (initInterpreterFromBuffer(g_dynamic_model_buf, g_dynamic_model_len, "/model.tflite (LittleFS)")) {
+                return true;
+            }
+        } else if (f) {
+            f.close();
         }
     }
+    loadDefaultScaler();
+    return initInterpreterFromBuffer(g_tinyml_model_data, g_tinyml_model_data_len, "model_data.h (Fabrica)");
+}
 
-    if (!g_input || !g_output_reg || !g_output_cls) {
-        Serial.println("[TINYML] ERROR: Tensores de entrada/salida no encontrados.");
-        return false;
-    }
-
-    g_ready = true;
-    Serial.printf("[TINYML] Modelo INT8 cargado (%u bytes Flash, %u bytes Arena usados).\n",
-                  g_tinyml_model_data_len,
-                  static_cast<unsigned int>(g_interpreter->arena_used_bytes()));
-    return true;
+bool begin() {
+    return reloadFromLittleFS();
 }
 
 bool pushReading(const SensorReading& r, float time_since_irr_min) {
@@ -118,7 +177,7 @@ bool pushReading(const SensorReading& r, float time_since_irr_min) {
     };
 
     for (int f = 0; f < TINYML_NUM_FEATURES; ++f) {
-        g_window[slot][f] = normalize_feature(raw_vec[f], f);
+        g_window[slot][f] = (raw_vec[f] - g_feat_mean[f]) / g_feat_std[f];
     }
     return isWindowReady();
 }
@@ -164,7 +223,7 @@ TinyMLPrediction runInference() {
     float reg_norm = (g_output_reg->type == kTfLiteInt8)
         ? dequantizeInt8ToFloat(g_output_reg->data.int8[0], g_output_reg->params.scale, g_output_reg->params.zero_point)
         : g_output_reg->data.f[0];
-    pred.predicted_soil_60m = fmaxf(15.0f, fminf(90.0f, denormalize_moisture_pred(reg_norm)));
+    pred.predicted_soil_60m = fmaxf(15.0f, fminf(90.0f, (reg_norm * g_y_std) + g_y_mean));
 
     // Descuantizar cabeza de clasificacion (3 clases)
     int best_cls = 0;

@@ -22,10 +22,13 @@ import io
 import json
 import os
 import secrets
+import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
 
+import httpx
+import pandas as pd
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
@@ -148,6 +151,27 @@ class ScenarioRequest(BaseModel):
     )
 
 
+class RetrainRequest(BaseModel):
+    source: str = Field("baseline_dataset", pattern="^(uploaded_csv|local_db|baseline_dataset)$")
+    csv_content: Optional[str] = None
+    epochs: int = Field(25, ge=5, le=60)
+
+
+class DeployEsp32Request(BaseModel):
+    esp32_ip: str = Field("192.168.4.1", min_length=7, max_length=64)
+    admin_pin: str = Field("2025", min_length=4, max_length=32)
+
+
+RETRAIN_STATE: dict[str, Any] = {
+    "running": False,
+    "progress": 0,
+    "stage": "Listo para reentrenar con datos reales.",
+    "last_result": None,
+    "error": None,
+}
+_retrain_lock = threading.Lock()
+
+
 # ----------------------------------------------------------------------
 # Dependencias de Autenticacion por Roles y Expiracion (TTL)
 # ----------------------------------------------------------------------
@@ -256,6 +280,46 @@ def get_status():
 @app.get("/api/telemetry/history")
 def get_history(limit: int = Query(48, ge=5, le=200)):
     return {"items": bridge.get_telemetry_history(limit=limit)}
+
+
+@app.get("/api/telemetry/export.csv")
+def export_telemetry_csv(limit: int = Query(10000, ge=10, le=50000)):
+    """Exporta las lecturas de sensores en el formato exacto para reentrenar TinyML."""
+    rows = bridge.get_telemetry_history(limit=limit)
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(
+        [
+            "timestamp",
+            "soil_moisture_pct",
+            "air_temp_c",
+            "air_humidity_pct",
+            "evapotranspiration_idx",
+            "time_since_last_irrigation_min",
+        ]
+    )
+    mins_since = 90.0
+    for r in rows:
+        if r.get("valve_open"):
+            mins_since = 0.0
+        else:
+            mins_since = min(2880.0, mins_since + 15.0)
+        writer.writerow(
+            [
+                _sanitize_csv_cell(r.get("timestamp", "")),
+                r.get("soil_moisture_pct"),
+                r.get("air_temp_c"),
+                r.get("air_humidity_pct"),
+                r.get("et_idx"),
+                mins_since,
+            ]
+        )
+    buf.seek(0)
+    return StreamingResponse(
+        iter([buf.getvalue()]),
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=telemetria_sensores_tinyml.csv"},
+    )
 
 
 @app.get("/api/metrics/thesis")
@@ -375,6 +439,129 @@ def simulator_step(user: dict = Depends(get_current_user)):
 @app.post("/api/simulator/scenario")
 def simulator_scenario(req: ScenarioRequest, user: dict = Depends(require_admin)):
     return bridge.run_scenario(req.scenario, actor=user["username"])
+
+
+# ----------------------------------------------------------------------
+# Reentrenamiento Offline en PC y Despliegue Wi-Fi al ESP32 (Solo Agronomo)
+# ----------------------------------------------------------------------
+def _run_retrain_worker(df_raw: pd.DataFrame, crop_cfg: dict[str, Any], epochs: int, actor: str) -> None:
+    from ml_pipeline.retrain_pipeline import retrain_from_dataframe
+
+    def on_progress(pct: int, msg: str) -> None:
+        with _retrain_lock:
+            RETRAIN_STATE["progress"] = pct
+            RETRAIN_STATE["stage"] = msg
+
+    try:
+        report = retrain_from_dataframe(
+            df_raw, crop_config=crop_cfg, epochs=epochs, progress_cb=on_progress
+        )
+        if report.get("deployed_locally"):
+            bridge.reload_model_live(actor=actor)
+        with _retrain_lock:
+            RETRAIN_STATE["running"] = False
+            RETRAIN_STATE["progress"] = 100
+            RETRAIN_STATE["stage"] = report.get("message", "Reentrenamiento completado.")
+            RETRAIN_STATE["last_result"] = report
+            RETRAIN_STATE["error"] = None
+    except Exception as exc:
+        with _retrain_lock:
+            RETRAIN_STATE["running"] = False
+            RETRAIN_STATE["progress"] = 0
+            RETRAIN_STATE["stage"] = f"Error: {exc}"
+            RETRAIN_STATE["error"] = str(exc)
+
+
+@app.get("/api/model/retrain/status")
+def get_retrain_status():
+    with _retrain_lock:
+        return dict(RETRAIN_STATE)
+
+
+@app.post("/api/model/retrain")
+def start_retrain(req: RetrainRequest, user: dict = Depends(require_admin)):
+    with _retrain_lock:
+        if RETRAIN_STATE["running"]:
+            raise HTTPException(status_code=409, detail="Ya hay un reentrenamiento en curso.")
+
+    try:
+        if req.source == "uploaded_csv":
+            if not req.csv_content or not req.csv_content.strip():
+                raise HTTPException(status_code=400, detail="Debes seleccionar un archivo CSV con datos de sensores.")
+            df_raw = pd.read_csv(io.StringIO(req.csv_content))
+        elif req.source == "local_db":
+            rows = bridge.get_telemetry_history(limit=20000)
+            if len(rows) < 240:
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        f"El historial local actual tiene {len(rows)} lecturas. "
+                        "Se requieren al menos 240 lecturas (~2.5 días) o subir un CSV del ESP32."
+                    ),
+                )
+            df_raw = pd.DataFrame(rows)
+        else:
+            raw_path = PROJECT_ROOT / "data" / "raw" / "caracas_cilantro_raw.csv"
+            if not raw_path.exists():
+                raise HTTPException(status_code=404, detail="Dataset base de Caracas no encontrado.")
+            df_raw = pd.read_csv(raw_path)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"No se pudo leer el CSV: {exc}") from exc
+
+    with _retrain_lock:
+        RETRAIN_STATE["running"] = True
+        RETRAIN_STATE["progress"] = 5
+        RETRAIN_STATE["stage"] = "Iniciando reentrenamiento TinyML INT8 en PC..."
+        RETRAIN_STATE["error"] = None
+
+    t = threading.Thread(
+        target=_run_retrain_worker,
+        args=(df_raw, dict(bridge.config), req.epochs, user["username"]),
+        daemon=True,
+    )
+    t.start()
+    return {"status": "started", "rows_loaded": int(len(df_raw))}
+
+
+@app.post("/api/model/deploy-esp32")
+def deploy_model_to_esp32(req: DeployEsp32Request, user: dict = Depends(require_admin)):
+    """Envía el modelo .tflite INT8 y scaler_params.json al ESP32 vía Wi-Fi local (sin recompilar)."""
+    proc_dir = PROJECT_ROOT / "data" / "processed"
+    tflite_path = proc_dir / "tinyml_irrigation_int8.tflite"
+    scaler_path = proc_dir / "scaler_params.json"
+    if not tflite_path.exists() or not scaler_path.exists():
+        raise HTTPException(status_code=404, detail="No se encontró el modelo INT8 o scaler_params.json.")
+
+    host = req.esp32_ip.strip().replace("http://", "").replace("https://", "").rstrip("/")
+    headers = {"X-Local-Pin": req.admin_pin.strip()}
+    try:
+        with httpx.Client(timeout=8.0) as client:
+            r1 = client.post(
+                f"http://{host}/api/model/upload?target=model",
+                content=tflite_path.read_bytes(),
+                headers={**headers, "Content-Type": "application/octet-stream"},
+            )
+            r1.raise_for_status()
+            r2 = client.post(
+                f"http://{host}/api/model/upload?target=scaler",
+                content=scaler_path.read_bytes(),
+                headers={**headers, "Content-Type": "application/json"},
+            )
+            r2.raise_for_status()
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"No se pudo conectar con el ESP32 en http://{host} (verifica que estés en el Wi-Fi Invernadero_Caracas_TinyML): {exc}",
+        ) from exc
+
+    bridge.log_event(
+        "MODEL_DEPLOYED",
+        f"Modelo INT8 ({round(tflite_path.stat().st_size / 1024.0, 2)} KB) enviado al ESP32 ({host}) vía Wi-Fi local.",
+        actor=user["username"],
+    )
+    return {"status": "deployed", "esp32_ip": host, "size_kb": round(tflite_path.stat().st_size / 1024.0, 2)}
 
 
 # ----------------------------------------------------------------------

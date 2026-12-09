@@ -598,14 +598,29 @@ class ESP32SimulatorBridge:
                 if self.soil_sensor_fault
                 else int(adc_dry - (self.soil_moisture_pct / 100.0) * span)
             )
+            quant_info = {}
+            q_path = PROC_DIR / "quantization_report.json"
+            if q_path.exists():
+                try:
+                    q_data = json.loads(q_path.read_text(encoding="utf-8"))
+                    quant_info = {
+                        "size_kb": q_data.get("int8", {}).get("size_kb"),
+                        "accuracy": q_data.get("int8", {}).get("accuracy"),
+                        "rmse_pct": q_data.get("int8", {}).get("rmse_pct"),
+                        "retrained_at_utc": q_data.get("retrained_at_utc"),
+                    }
+                except Exception:
+                    pass
             return {
                 "timestamp": self.sim_time.isoformat(timespec="seconds"),
+                "device_mode": "pc_simulator",
                 "fsm_state": self.fsm_state,
                 "mode": self.config["mode"],
                 "scenario": self.scenario,
                 "offline_mode": True,
                 "internet_connected": self.internet_connected,
                 "demo_mode": os.getenv("TINYML_DEMO_MODE", "1") != "0",
+                "model_info": quant_info,
                 "sensors": {
                     "soil_moisture_pct": None if self.soil_sensor_fault else round(self.soil_moisture_pct, 2),
                     "pending_infiltration_pct": round(self.pending_infiltration_pct, 2),
@@ -635,6 +650,18 @@ class ESP32SimulatorBridge:
                 "SELECT * FROM telemetry ORDER BY id DESC LIMIT ?", (limit,)
             ).fetchall()
         return [dict(r) for r in reversed(rows)]
+
+    def reload_model_live(self, actor: str = "agronomo") -> dict[str, Any]:
+        """Recarga el modelo TinyML INT8 y escalador Z-score en caliente tras reentrenar."""
+        with self._lock:
+            self._reload_model_and_scaler()
+            self.window_buf.clear()
+            self.log_event(
+                "MODEL_UPDATED",
+                f"Nuevo modelo TinyML INT8 ({round(self.tflite_path.stat().st_size / 1024.0, 2)} KB) recargado en vivo.",
+                actor=actor,
+            )
+            return self.get_status()
 
     def get_audit_logs(
         self,

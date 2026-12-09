@@ -17,7 +17,7 @@
         <h1>Invernadero Piloto Caracas</h1>
         <p class="subtitle">
           Riego Predictivo Inteligente (TinyML) · Cultivo: <strong id="hdr-crop">Cilantro</strong>
-          · Hora sim.: <span id="hdr-clock">--:--</span>
+          · <span id="hdr-clock-label">Hora sim.</span>: <span id="hdr-clock">--:--</span>
         </p>
       </div>
     </div>
@@ -34,7 +34,8 @@
     <button class="tab active" data-tab="panel">🌱 Panel Principal</button>
     <button class="tab" data-tab="cultivo">⚙️ Cultivo y Ajustes</button>
     <button class="tab" data-tab="bitacora">📋 Historial y Reportes</button>
-    <button class="tab" data-tab="laboratorio">🧪 Pruebas y Ahorro</button>
+    <button class="tab" data-tab="ia">🧠 Modelo IA</button>
+    <button class="tab" data-tab="laboratorio" id="tab-btn-laboratorio">🧪 Pruebas y Ahorro</button>
   </nav>
 
   <main class="container">
@@ -183,7 +184,7 @@
               <h2>Evolución de Humedad y Pronóstico</h2>
               <p class="muted">Pasa el cursor o toca cualquier punto del gráfico para ver el detalle horario.</p>
             </div>
-            <div class="row">
+            <div class="row" id="sim-controls-row">
               <button class="btn btn-outline btn-sm" id="btn-auto-sim" title="Avanza el reloj simulado automáticamente cada 5 segundos">
                 ▶️ Auto
               </button>
@@ -349,7 +350,101 @@
       </article>
     </section>
 
-    <!-- ==================== TAB 4: PRUEBAS Y AHORRO ==================== -->
+    <!-- ==================== TAB 4: MODELO IA Y REENTRENAMIENTO ==================== -->
+    <section id="tab-ia" class="tab-content">
+      <div id="ia-lock-banner" class="role-lock-box hidden">
+        <div>
+          🔒 <strong>Gestión de IA restringida a Agrónomo:</strong> puedes consultar las métricas y descargar datos de sensores, pero reentrenar o enviar un modelo nuevo al ESP32 requiere perfil de <strong>Agrónomo</strong>.
+        </div>
+        <button type="button" class="btn btn-primary btn-sm btn-switch-admin">Entrar como Agrónomo</button>
+      </div>
+
+      <div class="grid-2">
+        <article class="card">
+          <div class="card-header">
+            <div>
+              <h2>Modelo TinyML Activo (Edge AI INT8)</h2>
+              <p class="muted">Red neuronal Conv1D cuantizada a enteros de 8 bits ejecutándose localmente sin internet.</p>
+            </div>
+            <span class="meta-pill" id="ia-device-pill">Estación PC</span>
+          </div>
+
+          <div class="metrics-badges" id="ia-active-badges">
+            <span class="metric-chip">📦 Peso: <strong id="ia-size-kb">-- KB</strong></span>
+            <span class="metric-chip">🎯 Precisión: <strong id="ia-acc-pct">-- %</strong></span>
+            <span class="metric-chip">📏 RMSE +1h: <strong id="ia-rmse-pct">-- %</strong></span>
+            <span class="metric-chip">🧠 RAM Arena: <strong>12 KB</strong></span>
+          </div>
+
+          <hr class="divider" />
+
+          <div class="control-block">
+            <label>1. Recolección de Datos Reales de Sensores</label>
+            <p class="field-help">
+              Descarga el historial de humedad, temperatura y clima cada 15 minutos en el formato exacto que requiere el pipeline de entrenamiento.
+            </p>
+            <button type="button" class="btn btn-success btn-block" id="btn-export-telemetry-csv">
+              ⬇️ Descargar Datos de Sensores (CSV)
+            </button>
+          </div>
+
+          <div class="callout-ok mt-sm" id="ia-prod-hint">
+            💡 <strong>¿Cómo funciona en producción?</strong> El ESP32 graba lecturas reales en su memoria LittleFS. Cada 1–2 meses descargas este CSV desde el Wi-Fi local, reentrenas en tu PC en ~20 s y subes el nuevo <code>.tflite</code> al ESP32 sin recompilar código.
+          </div>
+        </article>
+
+        <article class="card" id="pc-retrain-card">
+          <div class="card-header">
+            <div>
+              <h2>2. Reentrenar IA en PC y Enviar al ESP32</h2>
+              <p class="muted">Entrena un nuevo modelo INT8 con datos reales, valida calidad (&lt; 40 KB y caída &lt; 2.5 %) y actualiza el ESP32 por Wi-Fi local.</p>
+            </div>
+            <span class="meta-pill">Rol: Agrónomo</span>
+          </div>
+
+          <div class="control-block">
+            <label for="select-retrain-source">Origen de los datos de entrenamiento</label>
+            <select id="select-retrain-source" class="btn-block">
+              <option value="uploaded_csv">📂 Subir archivo CSV descargado del ESP32</option>
+              <option value="baseline_dataset">🌱 Dataset base de Caracas (90 días / 8.640 lecturas)</option>
+              <option value="local_db">🗄️ Historial acumulado en SQLite local (≥ 240 lecturas)</option>
+            </select>
+
+            <div id="csv-upload-wrap" class="mt-sm">
+              <input type="file" id="input-retrain-csv" accept=".csv" class="btn-block" />
+              <small class="field-help">Columnas requeridas: <code>timestamp, soil_moisture_pct, air_temp_c, air_humidity_pct</code>.</small>
+            </div>
+
+            <button type="button" class="btn btn-primary btn-block mt-sm" id="btn-start-retrain">
+              🧠 Iniciar Reentrenamiento TinyML INT8
+            </button>
+
+            <div id="retrain-progress-box" class="retrain-progress hidden">
+              <div class="retrain-bar-track">
+                <div class="retrain-bar-fill" id="retrain-progress-fill" style="width: 0%"></div>
+              </div>
+              <span id="retrain-status-txt" class="field-help">Preparando pipeline...</span>
+            </div>
+
+            <div id="retrain-result-box" class="callout-ok hidden mt-sm"></div>
+          </div>
+
+          <hr class="divider" />
+
+          <div class="control-block">
+            <label>3. Actualizar Modelo en el ESP32 (Wi-Fi Local, sin cables)</label>
+            <p class="field-help">Conecta tu PC al Wi-Fi <code>Invernadero_Caracas_TinyML</code> y envía el archivo <code>.tflite</code> + <code>scaler.json</code> directamente a LittleFS.</p>
+            <div class="row">
+              <input type="text" id="input-esp32-ip" value="192.168.4.1" placeholder="IP del ESP32" class="grow" />
+              <input type="password" id="input-esp32-pin" value="2025" placeholder="PIN Admin" style="width: 110px" />
+              <button type="button" class="btn btn-secondary" id="btn-deploy-esp32">📡 Enviar al ESP32</button>
+            </div>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 5: PRUEBAS Y AHORRO ==================== -->
     <section id="tab-laboratorio" class="tab-content">
       <div id="lab-lock-banner" class="role-lock-box hidden">
         <div>

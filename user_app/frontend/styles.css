@@ -318,6 +318,17 @@ th { background: #eef5f0; color: var(--primary); font-weight: 700; }
 .scenario-card.danger { border-left: 4px solid var(--danger); }
 .scenario-card.ok { border-left: 4px solid #16a34a; }
 
+/* Progreso de reentrenamiento IA */
+.retrain-progress { margin-top: 0.75rem; display: flex; flex-direction: column; gap: 0.35rem; }
+.retrain-bar-track {
+  width: 100%; height: 10px; background: #e2ece6; border-radius: 999px; overflow: hidden;
+}
+.retrain-bar-fill {
+  height: 100%; background: linear-gradient(90deg, #2d6a4f, #52b788);
+  transition: width 0.35s ease;
+}
+.mt-sm { margin-top: 0.65rem; }
+
 .metrics-badges { display: flex; gap: 0.5rem; flex-wrap: wrap; margin-top: 0.8rem; }
 .metric-chip { background: #eef5f0; color: var(--primary); padding: 0.35rem 0.65rem; border-radius: 8px; font-size: 0.8rem; font-weight: 700; }
 .callout-ok {

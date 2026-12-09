@@ -225,6 +225,8 @@ void loop() {
             StorageRTC::appendAuditLog(now_epoch, "SENSOR_RECOVERED", "Sensores estables; saliendo de FAIL_SAFE", 0.0f);
         }
 
+        StorageRTC::appendTelemetryRow(g_last_reading, mins_since);
+
         if (TinyMLEngine::pushReading(g_last_reading, mins_since)) {
             g_fsm_state = SystemFSMState::TINYML_INFER;
             g_last_pred = TinyMLEngine::runInference();

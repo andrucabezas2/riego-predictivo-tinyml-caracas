@@ -315,3 +315,44 @@ def test_security_hardening_and_maintenance_lock(client: TestClient):
     r_locked = client.post("/api/auth/login", json={"username": "operador", "pin": "1234"})
     assert r_locked.status_code == 429
     reset_security_state()
+
+
+# ----------------------------------------------------------------------
+# 7. Exportacion de Telemetria, Reentrenamiento Offline y Produccion ESP32
+# ----------------------------------------------------------------------
+def test_telemetry_export_and_retrain_api(client: TestClient):
+    # 1. Exportacion CSV de telemetria en formato exacto de entrenamiento
+    res_tel = client.get("/api/telemetry/export.csv")
+    assert res_tel.status_code == 200
+    assert "text/csv" in res_tel.headers["content-type"]
+    header_line = res_tel.text.splitlines()[0]
+    assert "timestamp,soil_moisture_pct,air_temp_c,air_humidity_pct" in header_line
+
+    # 2. Estado de reentrenamiento y control de acceso por rol (Operador -> 403)
+    res_st = client.get("/api/model/retrain/status")
+    assert res_st.status_code == 200
+    assert "running" in res_st.json()
+
+    op_token = login_token(client, "operador", "1234")
+    res_forb = client.post(
+        "/api/model/retrain",
+        headers={"Authorization": f"Bearer {op_token}"},
+        json={"source": "uploaded_csv", "csv_content": ""},
+    )
+    assert res_forb.status_code == 403
+
+    # 3. Agronomo recibe 400 si intenta reentrenar con CSV vacio
+    adm_token = login_token(client, "agronomo", "2025")
+    res_empty = client.post(
+        "/api/model/retrain",
+        headers={"Authorization": f"Bearer {adm_token}"},
+        json={"source": "uploaded_csv", "csv_content": ""},
+    )
+    assert res_empty.status_code == 400
+
+    # 4. Verificar endpoints de produccion en el firmware ESP32 (LittleFS + OTA modelo)
+    local_api_cpp = (PROJECT_ROOT / "firmware_esp32" / "src" / "local_api.cpp").read_text(encoding="utf-8")
+    assert "/api/telemetry/export.csv" in local_api_cpp
+    assert "/api/model/upload" in local_api_cpp
+    assert "serveStatic" in local_api_cpp
+    assert "esp32_production" in local_api_cpp

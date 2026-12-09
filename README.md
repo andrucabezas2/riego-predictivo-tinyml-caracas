@@ -15,9 +15,8 @@
 [¿Qué hace?](#-qué-hace-este-proyecto) •
 [Demo en Vivo](#-demo-visual-de-la-aplicación-web-offline-pwa) •
 [¿Por qué?](#-por-qué-se-hace) •
-[¿Cómo funciona?](#%EF%B8%8F-cómo-funciona) •
-[Resultados](#-resultados-verificados) •
-[Cómo aplicarlo](#-cómo-aplicarlo-en-un-invernadero-o-huerto-real) •
+[Reentrenar IA](#-reentrenamiento-de-ia-en-pc-y-actualización-wi-fi) •
+[Paso a Producción](#-paso-a-producción-invernadero-real-web-pc-y-móvil) •
 [Estructura](#-estructura-del-proyecto)
 
 </div>
@@ -31,10 +30,12 @@
 3. [¿Cómo funciona?](#%EF%B8%8F-cómo-funciona)
 4. [Elección del Modelo TinyML](#-elección-del-modelo-tinyml)
 5. [Resultados Verificados](#-resultados-verificados)
-6. [Cómo aplicarlo en un invernadero o huerto real](#-cómo-aplicarlo-en-un-invernadero-o-huerto-real)
-7. [Aplicación Web Local (PWA) y Seguridad](#-aplicación-web-local-pwa-y-seguridad)
-8. [Estructura del Proyecto](#-estructura-del-proyecto)
-9. [Pruebas Automatizadas](#-pruebas-automatizadas)
+6. [Reentrenamiento de IA en PC y Actualización Wi-Fi](#-reentrenamiento-de-ia-en-pc-y-actualización-wi-fi)
+7. [Paso a Producción (Invernadero Real: Web PC y Móvil)](#-paso-a-producción-invernadero-real-web-pc-y-móvil)
+8. [Cómo aplicarlo en un invernadero o huerto real](#-cómo-aplicarlo-en-un-invernadero-o-huerto-real)
+9. [Aplicación Web Local (PWA) y Seguridad](#-aplicación-web-local-pwa-y-seguridad)
+10. [Estructura del Proyecto](#-estructura-del-proyecto)
+11. [Pruebas Automatizadas](#-pruebas-automatizadas)
 
 ---
 
@@ -77,9 +78,13 @@ Recorrido real por el sistema ejecutándose **100 % local** (panel en vivo, inic
 | :---: | :---: |
 | ![Parada de Emergencia](docs/media/screenshots/05_parada_emergencia.png) | ![Cultivo y Ajustes](docs/media/screenshots/06_cultivo_ajustes.png) |
 
-| Bitácora INSAI y Exportación CSV | Laboratorio de Fallos (`FAIL_SAFE`) y Ahorro |
+| Bitácora INSAI y Exportación CSV | Gestión de Modelo IA y Reentrenamiento PC |
 | :---: | :---: |
-| ![Bitácora INSAI](docs/media/screenshots/07_historial_insai.png) | ![Laboratorio Fail-Safe](docs/media/screenshots/08_pruebas_failsafe.png) |
+| ![Bitácora INSAI](docs/media/screenshots/07_historial_insai.png) | ![Modelo IA y Reentrenamiento](docs/media/screenshots/09_modelo_ia_reentrenar.png) |
+
+| Laboratorio de Fallos (`FAIL_SAFE`) y Ahorro | |
+| :---: | :---: |
+| ![Laboratorio Fail-Safe](docs/media/screenshots/08_pruebas_failsafe.png) | |
 
 </details>
 
@@ -195,6 +200,62 @@ En una simulación continua de **30 días en Caracas**, el controlador predictiv
 
 ---
 
+## 🔄 Reentrenamiento de IA en PC y Actualización Wi-Fi
+
+Un microcontrolador **ESP32** está optimizado para **inferencia** (~1.9 ms y 12 KB RAM), pero por sus límites físicos de SRAM y CPU no ejecuta *backpropagation* (entrenamiento completo). Por ello, este proyecto implementa el flujo estándar de la industria **TinyML**: *el ESP32 recolecta datos reales 24/7, la PC del Agrónomo reentrena en ~20 s y envía el modelo actualizado por Wi-Fi local sin recompilar código C++*.
+
+```mermaid
+flowchart LR
+    ESP["1. ESP32 en Invernadero<br/>Graba /telemetry.csv en LittleFS"] -->|"Descarga CSV<br/>(Wi-Fi Local)"| PC["2. PC del Agrónomo (PWA)<br/>Pestaña 🧠 Modelo IA"]
+    PC -->|"retrain_pipeline.py<br/>02 → 03 → 04 (~20 s)"| VAL["3. Compuertas de Calidad<br/>Flash < 40 KB · Caída INT8 < 2.5 %<br/>Respaldo automático"]
+    VAL -->|"POST /api/model/upload<br/>(Wi-Fi Local, sin cables)"| ESP2["4. ESP32 Recarga en Caliente<br/>/model.tflite + /scaler.json"]
+```
+
+### ¿Cómo lo usa el Agrónomo en 3 pasos?
+1. **Descargar datos reales:** En la pestaña **🧠 Modelo IA**, pulsa **`⬇️ Descargar Datos de Sensores (CSV)`** (`GET /api/telemetry/export.csv`).
+2. **Reentrenar en PC con respaldo seguro:** Sube el CSV (mínimo 240 lecturas de 15 min) y pulsa **`🧠 Iniciar Reentrenamiento TinyML INT8`**. El sistema limpia el ruido con [agronomy_physics.py](ml_pipeline/agronomy_physics.py), entrena `TinyML_Conv1D`, cuantiza a INT8, verifica las compuertas de calidad y respalda el modelo previo en `data/processed/backup/`.
+3. **Enviar al ESP32 por Wi-Fi local:** Conectado al Wi-Fi `Invernadero_Caracas_TinyML`, pulsa **`📡 Enviar al ESP32`** (`192.168.4.1`). El ESP32 guarda `/model.tflite` y `/scaler.json` en LittleFS y recarga el motor TinyML al instante (si algo fallara, vuelve automáticamente al modelo de fábrica en `model_data.h`).
+
+<div align="center">
+  <img src="docs/media/screenshots/09_modelo_ia_reentrenar.png" alt="Pestaña Modelo IA y Reentrenamiento en PC" width="90%" />
+</div>
+
+---
+
+## 🏭 Paso a Producción (Invernadero Real: Web PC y Móvil)
+
+En la fase de **producción**, el ESP32 trabaja **100 % autónomo sin PC ni internet** y sirve la propia aplicación web (PWA) directamente desde su memoria **LittleFS**. Cuando la PWA detecta `device_mode = "esp32_production"`, **oculta automáticamente** el emulador (`⏩ +15 min`, `▶️ Auto` y la pestaña `🧪 Pruebas y Ahorro`) y muestra una interfaz limpia de campo.
+
+### Así se ve la aplicación en Producción
+
+#### 💻 Vista Web en PC / Laptop (conectada al Wi-Fi del ESP32)
+| Panel Operativo en Producción (`Hora RTC`) | Pestaña Modelo IA en Producción (Descarga CSV) |
+| :---: | :---: |
+| ![Producción PC Panel](docs/media/screenshots/prod_pc_panel.png) | ![Producción PC Modelo IA](docs/media/screenshots/prod_pc_modelo_ia.png) |
+
+#### 📱 Vista Móvil en Teléfono del Operador (Responsiva / PWA Offline)
+| Monitoreo en Vivo desde el Celular | Controles de Riego, Emergencia y Gráfica |
+| :---: | :---: |
+| <img src="docs/media/screenshots/prod_movil_panel.png" alt="Producción Móvil Panel" width="320" /> | <img src="docs/media/screenshots/prod_movil_control.png" alt="Producción Móvil Control" width="320" /> |
+
+### Checklist paso a paso para pasar a Producción
+1. **Desactivar modo simulación en el firmware:**
+   En `firmware_esp32/include/config.h` y `firmware_esp32/platformio.ini`, cambia `SIMULATION_MODE` a `0` y personaliza `WIFI_AP_PASS`, `LOCAL_OPERATOR_PIN` y `LOCAL_ADMIN_PIN`.
+2. **Preparar la PWA dentro de LittleFS del ESP32:**
+   Copia `user_app/frontend/index.html` a `firmware_esp32/data/index.html` y el resto de estáticos (`app.js`, `styles.css`, `manifest.json`, `sw.js`) a `firmware_esp32/data/static/`, luego súbelos a la Flash del ESP32:
+   ```bash
+   cd firmware_esp32
+   pio run --target uploadfs
+   ```
+3. **Compilar y cargar el firmware C++17:**
+   ```bash
+   pio run --target upload
+   ```
+4. **Conectar y calibrar en campo:**
+   Conecta tu celular o laptop al Wi-Fi `Invernadero_Caracas_TinyML`, abre **`http://192.168.4.1`**, inicia sesión como **Agrónomo**, calibra `adc_dry` (seco) y `adc_wet` (saturado) en **⚙️ Cultivo y Ajustes** y guarda en NVS. ¡El sistema queda operando 24/7 sin internet ni PC!
+
+---
+
 ## 🚀 Cómo aplicarlo en un invernadero o huerto real
 
 Puedes usar este proyecto de **dos maneras**: probarlo completo en tu computadora **sin comprar nada** (modo simulación) o montarlo físicamente en un invernadero real.
@@ -299,12 +360,14 @@ Cuando el ESP32 está en campo, crea su propia red Wi-Fi local (sin internet):
 
 ```text
 riego-predictivo-tinyml-caracas/
-├── ml_pipeline/              # Pipeline de IA (Python): generación, EDA, entrenamiento, cuantización INT8 y métricas
+├── ml_pipeline/              # Pipeline de IA (Python): física agronómica, entrenamiento, INT8 y reentrenamiento
+│   ├── agronomy_physics.py   # Módulo único de física climática, hidráulica, reglas y filtro causal
 │   ├── 01_data_generator.py
 │   ├── 02_eda_preprocess.py
 │   ├── 03_train_model.py
 │   ├── 04_quantize_tflm.py
-│   └── 05_evaluate_metrics.py
+│   ├── 05_evaluate_metrics.py
+│   └── retrain_pipeline.py   # Orquestador seguro de reentrenamiento con compuertas y respaldo
 ├── data/                     # Datasets crudos, procesados, modelos (.keras / .tflite) y reportes JSON
 │   ├── raw/
 │   └── processed/

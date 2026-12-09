@@ -86,6 +86,7 @@ namespace SensorManager {
 
 namespace TinyMLEngine {
     bool begin();
+    bool reloadFromLittleFS();
     bool pushReading(const SensorReading& reading, float time_since_irr_min);
     bool isWindowReady();
     TinyMLPrediction runInference();
@@ -112,6 +113,7 @@ namespace StorageRTC {
     void saveRuntimeState(float total_liters, uint32_t last_irr_epoch, bool power_loss_flag);
     void loadRuntimeState(float& total_liters, uint32_t& last_irr_epoch);
     void appendAuditLog(uint32_t epoch, const char* event_type, const char* detail, float liters);
+    void appendTelemetryRow(const SensorReading& r, float time_since_irr_min);
     String readRecentLogsJson(size_t max_lines = 40);
 }
 

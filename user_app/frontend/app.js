@@ -5,9 +5,11 @@ const state = {
   username: localStorage.getItem("tinyml_user") || null,
   config: null,
   demoMode: true,
+  productionView: new URLSearchParams(window.location.search).get("mode") === "production",
   telemetryItems: [],
   valveCountdown: { open: false, remaining: 0, target: 0 },
   autoSimTimer: null,
+  retrainPollTimer: null,
 };
 
 if ("serviceWorker" in navigator) {
@@ -119,6 +121,8 @@ function updateRolePermissionsUI() {
   // Bloqueo preventivo amigable para secciones exclusivas de Agronomo
   document.getElementById("config-lock-banner").classList.toggle("hidden", isAdmin);
   document.getElementById("lab-lock-banner").classList.toggle("hidden", isAdmin);
+  const iaLock = document.getElementById("ia-lock-banner");
+  if (iaLock) iaLock.classList.toggle("hidden", isAdmin);
 
   document.getElementById("select-mode").disabled = !isAdmin;
   document.getElementById("btn-set-mode").disabled = !isAdmin;
@@ -129,6 +133,25 @@ function updateRolePermissionsUI() {
   document.querySelectorAll(".scenario-btn").forEach((el) => {
     el.disabled = !isAdmin;
   });
+  ["btn-start-retrain", "btn-deploy-esp32", "select-retrain-source", "input-retrain-csv", "input-esp32-ip", "input-esp32-pin"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.disabled = !isAdmin;
+  });
+
+  // Modo Produccion (ESP32 real o ?mode=production): oculta controles de simulador
+  const isProd = Boolean(state.productionView);
+  const simRow = document.getElementById("sim-controls-row");
+  if (simRow) simRow.classList.toggle("hidden", isProd);
+  const labTabBtn = document.getElementById("tab-btn-laboratorio");
+  if (labTabBtn) labTabBtn.classList.toggle("hidden", isProd);
+  const pcRetrainCard = document.getElementById("pc-retrain-card");
+  if (pcRetrainCard) pcRetrainCard.classList.toggle("hidden", isProd);
+  const clockLbl = document.getElementById("hdr-clock-label");
+  if (clockLbl) clockLbl.textContent = isProd ? "Hora RTC" : "Hora sim.";
+  const iaPill = document.getElementById("ia-device-pill");
+  if (iaPill) iaPill.textContent = isProd ? "ESP32 Producción" : "Estación PC";
+  const netBadge = document.getElementById("badge-network");
+  if (netBadge && isProd) netBadge.textContent = "● ESP32 Producción · Wi-Fi Local";
 
   // Bloqueo visual cuando el sistema esta en Modo Mantenimiento
   const isMaint = state.config && state.config.mode === "MAINTENANCE";
@@ -327,6 +350,18 @@ async function refreshStatus() {
     const s = await apiFetch("/api/status");
     state.config = s.config;
     state.demoMode = s.demo_mode !== false;
+    if (s.device_mode === "esp32_production") {
+      state.productionView = true;
+    }
+
+    if (s.model_info) {
+      const szEl = document.getElementById("ia-size-kb");
+      const accEl = document.getElementById("ia-acc-pct");
+      const rmseEl = document.getElementById("ia-rmse-pct");
+      if (szEl && s.model_info.size_kb != null) szEl.textContent = `${s.model_info.size_kb} KB`;
+      if (accEl && s.model_info.accuracy != null) accEl.textContent = `${(s.model_info.accuracy * 100).toFixed(2)} %`;
+      if (rmseEl && s.model_info.rmse_pct != null) rmseEl.textContent = `${s.model_info.rmse_pct.toFixed(2)} %`;
+    }
 
     updateRolePermissionsUI();
     updateLitersPreview();
@@ -788,6 +823,99 @@ async function loadThesisMetrics() {
 
   document.getElementById("savings-callout").textContent =
     `En 30 días de clima en Caracas, el riego predictivo TinyML ahorró ${w.ahorro_hidrico_vs_temporizador_pct}% de agua frente al temporizador tradicional, eliminó el sobre-riego y mantuvo el cilantro en humedad óptima el ${w.predictivo_tinyml.time_in_optimal_pct}% del tiempo.`;
+}
+
+// --- Pestana Modelo IA: Descarga de Telemetria, Reentrenamiento PC y Envio al ESP32 ---
+const srcSelect = document.getElementById("select-retrain-source");
+if (srcSelect) {
+  srcSelect.addEventListener("change", () => {
+    const showUpload = srcSelect.value === "uploaded_csv";
+    document.getElementById("csv-upload-wrap").classList.toggle("hidden", !showUpload);
+  });
+}
+
+const btnExportTel = document.getElementById("btn-export-telemetry-csv");
+if (btnExportTel) {
+  btnExportTel.addEventListener("click", () => {
+    window.location.href = "/api/telemetry/export.csv";
+  });
+}
+
+async function pollRetrainStatus() {
+  try {
+    const st = await apiFetch("/api/model/retrain/status");
+    const box = document.getElementById("retrain-progress-box");
+    const fill = document.getElementById("retrain-progress-fill");
+    const txt = document.getElementById("retrain-status-txt");
+    const resBox = document.getElementById("retrain-result-box");
+    if (!box) return;
+
+    box.classList.remove("hidden");
+    fill.style.width = `${st.progress || 0}%`;
+    txt.textContent = `${st.progress || 0}% · ${st.stage || ""}`;
+
+    if (!st.running) {
+      clearInterval(state.retrainPollTimer);
+      state.retrainPollTimer = null;
+      if (st.error) {
+        showAlert(st.error, "danger");
+      } else if (st.last_result) {
+        const r = st.last_result;
+        resBox.classList.remove("hidden");
+        resBox.innerHTML = `<strong>${r.status === "approved" ? "✅ Modelo Aprobado y Activado" : "⚠️ Modelo Rechazado"}</strong><br/>
+          Registros usados: <strong>${r.rows_used}</strong> · Peso INT8: <strong>${r.new_int8.size_kb} KB</strong> ·
+          Accuracy: <strong>${(r.new_int8.accuracy * 100).toFixed(2)} %</strong> ·
+          RMSE (+1 h): <strong>${r.new_int8.rmse_pct.toFixed(2)} %</strong>`;
+        showAlert(r.message || "Reentrenamiento completado.");
+        refreshStatus();
+      }
+    }
+  } catch (_) {}
+}
+
+const btnStartRetrain = document.getElementById("btn-start-retrain");
+if (btnStartRetrain) {
+  btnStartRetrain.addEventListener("click", async () => {
+    const source = document.getElementById("select-retrain-source").value;
+    let csvContent = null;
+    if (source === "uploaded_csv") {
+      const fileInput = document.getElementById("input-retrain-csv");
+      if (!fileInput.files || !fileInput.files[0]) {
+        showAlert("Selecciona primero un archivo CSV de sensores descargado del ESP32.", "warn");
+        return;
+      }
+      csvContent = await fileInput.files[0].text();
+    }
+    try {
+      await apiFetch("/api/model/retrain", {
+        method: "POST",
+        body: JSON.stringify({ source, csv_content: csvContent, epochs: 25 }),
+      });
+      showAlert("Reentrenamiento TinyML INT8 iniciado en tu PC...");
+      if (state.retrainPollTimer) clearInterval(state.retrainPollTimer);
+      pollRetrainStatus();
+      state.retrainPollTimer = setInterval(pollRetrainStatus, 1500);
+    } catch (err) {
+      showAlert(err.message, "danger");
+    }
+  });
+}
+
+const btnDeployEsp32 = document.getElementById("btn-deploy-esp32");
+if (btnDeployEsp32) {
+  btnDeployEsp32.addEventListener("click", async () => {
+    const esp32_ip = document.getElementById("input-esp32-ip").value.trim();
+    const admin_pin = document.getElementById("input-esp32-pin").value.trim();
+    try {
+      const res = await apiFetch("/api/model/deploy-esp32", {
+        method: "POST",
+        body: JSON.stringify({ esp32_ip, admin_pin }),
+      });
+      showAlert(`Modelo INT8 (${res.size_kb} KB) enviado correctamente al ESP32 (${res.esp32_ip}).`);
+    } catch (err) {
+      showAlert(err.message, "danger");
+    }
+  });
 }
 
 // Arranque

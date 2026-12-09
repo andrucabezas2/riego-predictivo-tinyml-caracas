@@ -26,13 +26,24 @@ bool g_fs_ok  = false;
 bool g_rtc_ok = false;
 uint32_t g_fallback_boot_epoch = 1735732800UL; // 2025-01-01 12:00:00 VET local
 
-constexpr char AUDIT_LOG_PATH[] = "/audit_log.csv";
-constexpr char AUDIT_BAK_PATH[] = "/audit_log.bak";
+constexpr char AUDIT_LOG_PATH[]    = "/audit_log.csv";
+constexpr char AUDIT_BAK_PATH[]    = "/audit_log.bak";
+constexpr char TELEMETRY_PATH[]    = "/telemetry.csv";
+constexpr char TELEMETRY_BAK[]     = "/telemetry.bak";
+constexpr size_t MAX_TELEMETRY_BYTES = 256 * 1024;
 
 void initLogHeader() {
     File f = LittleFS.open(AUDIT_LOG_PATH, FILE_WRITE);
     if (f) {
         f.println("epoch_local,event_type,detail,liters");
+        f.close();
+    }
+}
+
+void initTelemetryHeader() {
+    File f = LittleFS.open(TELEMETRY_PATH, FILE_WRITE);
+    if (f) {
+        f.println("timestamp,soil_moisture_pct,air_temp_c,air_humidity_pct,evapotranspiration_idx,time_since_last_irrigation_min");
         f.close();
     }
 }
@@ -42,8 +53,9 @@ void begin() {
     g_fs_ok = LittleFS.begin(true);
     if (!g_fs_ok) {
         Serial.println("[STORAGE] ADVERTENCIA: Fallo al montar LittleFS.");
-    } else if (!LittleFS.exists(AUDIT_LOG_PATH)) {
-        initLogHeader();
+    } else {
+        if (!LittleFS.exists(AUDIT_LOG_PATH)) initLogHeader();
+        if (!LittleFS.exists(TELEMETRY_PATH)) initTelemetryHeader();
     }
 
 #if !SIMULATION_MODE
@@ -169,6 +181,34 @@ void appendAuditLog(uint32_t epoch, const char* event_type, const char* detail, 
 
     f.printf("%lu,%s,\"%s\",%.3f\n",
              static_cast<unsigned long>(epoch), event_type, safe_detail, liters);
+    f.close();
+}
+
+void appendTelemetryRow(const SensorReading& r, float time_since_irr_min) {
+    if (!g_fs_ok || !r.valid) return;
+
+    if (LittleFS.exists(TELEMETRY_PATH)) {
+        File chk = LittleFS.open(TELEMETRY_PATH, FILE_READ);
+        if (chk) {
+            size_t sz = chk.size();
+            chk.close();
+            if (sz >= MAX_TELEMETRY_BYTES) {
+                if (LittleFS.exists(TELEMETRY_BAK)) LittleFS.remove(TELEMETRY_BAK);
+                LittleFS.rename(TELEMETRY_PATH, TELEMETRY_BAK);
+                initTelemetryHeader();
+            }
+        }
+    }
+
+    File f = LittleFS.open(TELEMETRY_PATH, FILE_APPEND);
+    if (!f) return;
+    f.printf("%lu,%.2f,%.2f,%.2f,%.3f,%.1f\n",
+             static_cast<unsigned long>(r.epoch_utc),
+             r.soil_moisture_pct,
+             r.air_temp_c,
+             r.air_humidity_pct,
+             r.evapotranspiration_idx,
+             time_since_irr_min);
     f.close();
 }
 
