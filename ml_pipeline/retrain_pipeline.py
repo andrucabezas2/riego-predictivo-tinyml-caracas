@@ -2,13 +2,14 @@
 retrain_pipeline.py
 ===================
 Orquestador seguro de reentrenamiento offline en PC para el usuario final
-(Agronomo / Administrador). Permite reentrenar el modelo TinyML_Conv1D INT8
-a partir de un CSV real descargado del ESP32 o del historial local:
+(Agronomo / Administrador). Permite reentrenar el modelo TinyML INT8 (comparando
+automaticamente `TinyML_MLP` y `TinyML_Conv1D` para elegir el optimo) a partir
+de un CSV real descargado del ESP32 o del historial local:
 
   1. Valida formato y cantidad minima de registros (>= 240 lecturas de 15 min).
   2. Aplica limpieza causal identica al ESP32 (`CausalSensorFilter`).
   3. Genera automaticamente objetivos (+60 min y clases 0/1/2 segun cultivo).
-  4. Entrena `TinyML_Conv1D` y cuantiza a TFLite Micro INT8 puro.
+  4. Entrena `TinyML_MLP` y `TinyML_Conv1D`, selecciona el mejor y cuantiza a INT8.
   5. Ejecuta compuertas de calidad (< 40 KB, caida INT8 < 2.5 %, RMSE acotado).
   6. Crea respaldo automatico en `data/processed/backup/` antes de activar el
      nuevo modelo `.tflite`, `scaler_params.json` y headers C++ del ESP32.
@@ -164,12 +165,12 @@ def _eval_tflite_model(
     }
 
 
-def _export_model_c_header(tflite_bytes: bytes, out_path: Path) -> None:
+def _export_model_c_header(tflite_bytes: bytes, out_path: Path, model_name: str = "TinyML_MLP") -> None:
     lines = [
         "#ifndef MODEL_DATA_H",
         "#define MODEL_DATA_H",
         "",
-        "// Modelo TinyML_Conv1D cuantizado INT8 (autogenerado por retrain_pipeline.py)",
+        f"// Modelo {model_name} cuantizado INT8 (autogenerado por retrain_pipeline.py)",
         "#include <cstdint>",
         "",
         f"constexpr unsigned int g_tinyml_model_data_len = {len(tflite_bytes)};",
@@ -231,31 +232,52 @@ def retrain_from_dataframe(
     y_reg_mean = float(y_reg_train.mean())
     y_reg_std = float(max(1e-3, y_reg_train.std()))
 
-    notify(40, f"Entrenando TinyML_Conv1D con {n_total} ventanas reales...")
+    notify(40, f"Entrenando y comparando TinyML_MLP vs TinyML_Conv1D ({n_total} ventanas)...")
     tf.keras.utils.set_random_seed(42)
-    model = mod_train.build_cnn1d_model((WINDOW_SIZE, len(FEATURE_COLS)))
-    model.compile(
-        optimizer=keras.optimizers.Adam(learning_rate=2e-3),
-        loss={"moisture_pred": "mse", "irrigation_cls": "sparse_categorical_crossentropy"},
-        loss_weights={"moisture_pred": 1.5, "irrigation_cls": 1.0},
-        metrics={"moisture_pred": ["mae"], "irrigation_cls": ["accuracy"]},
-    )
-    callbacks = [
-        keras.callbacks.EarlyStopping(monitor="val_loss", patience=6, restore_best_weights=True),
-        keras.callbacks.ReduceLROnPlateau(monitor="val_loss", factor=0.5, patience=3, min_lr=1e-4),
+    input_shape = (WINDOW_SIZE, len(FEATURE_COLS))
+    candidates = [
+        ("TinyML_MLP", mod_train.build_mlp_model(input_shape)),
+        ("TinyML_Conv1D", mod_train.build_cnn1d_model(input_shape)),
     ]
-    model.fit(
-        X_train,
-        {"moisture_pred": (y_reg_train - y_reg_mean) / y_reg_std, "irrigation_cls": y_cls_train},
-        validation_data=(
-            X_val,
-            {"moisture_pred": (y_reg_val - y_reg_mean) / y_reg_std, "irrigation_cls": y_cls_val},
-        ),
-        epochs=epochs,
-        batch_size=64,
-        callbacks=callbacks,
-        verbose=0,
-    )
+
+    best_score = -1e9
+    selected_name = "TinyML_MLP"
+    model = candidates[0][1]
+
+    for cand_name, cand_model in candidates:
+        cand_model.compile(
+            optimizer=keras.optimizers.Adam(learning_rate=2e-3),
+            loss={"moisture_pred": "mse", "irrigation_cls": "sparse_categorical_crossentropy"},
+            loss_weights={"moisture_pred": 1.5, "irrigation_cls": 1.0},
+            metrics={"moisture_pred": ["mae"], "irrigation_cls": ["accuracy"]},
+        )
+        callbacks = [
+            keras.callbacks.EarlyStopping(monitor="val_loss", patience=6, restore_best_weights=True),
+            keras.callbacks.ReduceLROnPlateau(monitor="val_loss", factor=0.5, patience=3, min_lr=1e-4),
+        ]
+        cand_model.fit(
+            X_train,
+            {"moisture_pred": (y_reg_train - y_reg_mean) / y_reg_std, "irrigation_cls": y_cls_train},
+            validation_data=(
+                X_val,
+                {"moisture_pred": (y_reg_val - y_reg_mean) / y_reg_std, "irrigation_cls": y_cls_val},
+            ),
+            epochs=epochs,
+            batch_size=64,
+            callbacks=callbacks,
+            verbose=0,
+        )
+        p_reg_n, p_cls_probs = cand_model.predict(X_test, verbose=0)
+        p_reg = (p_reg_n.reshape(-1) * y_reg_std) + y_reg_mean
+        p_cls = np.argmax(p_cls_probs, axis=1)
+        c_rmse = float(np.sqrt(mean_squared_error(y_reg_test, p_reg)))
+        c_acc = float(accuracy_score(y_cls_test, p_cls))
+        c_f1 = float(f1_score(y_cls_test, p_cls, average="macro", zero_division=0))
+        score = c_acc + 0.5 * c_f1 - 0.03 * c_rmse
+        if score > best_score:
+            best_score = score
+            selected_name = cand_name
+            model = cand_model
 
     notify(72, "Cuantizando modelo a TensorFlow Lite Micro INT8...")
     conv_fp32 = tf.lite.TFLiteConverter.from_keras_model(model)
@@ -297,6 +319,7 @@ def retrain_from_dataframe(
 
     result = {
         "status": "approved" if approved else "rejected",
+        "model_name": selected_name,
         "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "rows_used": int(len(df_clean)),
         "windows_total": int(n_total),
@@ -346,7 +369,7 @@ def retrain_from_dataframe(
     (PROC_DIR / "scaler_params.json").write_text(json.dumps(scaler_json, indent=2), encoding="utf-8")
 
     quant_report = {
-        "model_name": "TinyML_Conv1D",
+        "model_name": selected_name,
         "fp32": fp32_metrics,
         "int8": int8_metrics,
         "compression_ratio": round(fp32_metrics["size_bytes"] / max(1, int8_metrics["size_bytes"]), 2),
@@ -360,11 +383,11 @@ def retrain_from_dataframe(
 
     # Regenerar headers C++ del ESP32
     mod_eda.export_scaler_header(mean, std, y_reg_mean, y_reg_std, FW_INC_DIR / "scaler_params.h")
-    _export_model_c_header(int8_bytes, FW_INC_DIR / "model_data.h")
+    _export_model_c_header(int8_bytes, FW_INC_DIR / "model_data.h", model_name=selected_name)
 
     result["deployed_locally"] = True
     result["message"] = (
-        f"Nuevo modelo INT8 ({int8_metrics['size_kb']} KB) aprobado y activado: "
+        f"Nuevo modelo {selected_name} INT8 ({int8_metrics['size_kb']} KB) aprobado y activado: "
         f"Accuracy {int8_metrics['accuracy']*100:.2f} %, RMSE {int8_metrics['rmse_pct']:.2f} %."
     )
     notify(100, result["message"])

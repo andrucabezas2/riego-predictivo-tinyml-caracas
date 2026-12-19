@@ -576,8 +576,11 @@ class ESP32SimulatorBridge:
             elif scenario_name == "recover_normal":
                 self.scenario = "normal_caracas"
                 self.soil_sensor_fault = False
+                self.fault_streak = 0
                 self.emergency_stopped = False
                 self.fsm_state = "IDLE_MONITORING"
+                if not self.valve_open:
+                    self.valve_reason = "INIT_SAFE_CLOSED"
                 self.log_event("SYSTEM_RECOVER", "Condiciones normales restauradas", actor=actor)
                 self.step(15, record_telemetry=True)
             else:
@@ -587,9 +590,12 @@ class ESP32SimulatorBridge:
     # ------------------------------------------------------------------
     # Consultas de estado, historial y bitacora
     # ------------------------------------------------------------------
-    def get_status(self) -> dict[str, Any]:
+    def get_status(self, include_history: bool = False, history_limit: int = 36) -> dict[str, Any]:
         with self._lock:
             active_sec, remaining_sec = self._sync_valve_timer()
+            if not self.valve_open and not self.emergency_stopped and not self.soil_sensor_fault:
+                if self.valve_reason in ("SENSOR_FAIL_SAFE", "EMERGENCY_STOP"):
+                    self.valve_reason = "INIT_SAFE_CLOSED"
             adc_dry = int(self.config["adc_dry"])
             adc_wet = int(self.config["adc_wet"])
             span = max(1, adc_dry - adc_wet)
@@ -604,14 +610,18 @@ class ESP32SimulatorBridge:
                 try:
                     q_data = json.loads(q_path.read_text(encoding="utf-8"))
                     quant_info = {
+                        "model_name": q_data.get("model_name", "TinyML_MLP"),
                         "size_kb": q_data.get("int8", {}).get("size_kb"),
+                        "tensor_arena_kb": q_data.get("int8", {}).get("tensor_arena_kb", 12.0),
                         "accuracy": q_data.get("int8", {}).get("accuracy"),
                         "rmse_pct": q_data.get("int8", {}).get("rmse_pct"),
+                        "r2": q_data.get("int8", {}).get("r2"),
+                        "est_esp32_latency_ms": q_data.get("int8", {}).get("est_esp32_latency_ms"),
                         "retrained_at_utc": q_data.get("retrained_at_utc"),
                     }
                 except Exception:
                     pass
-            return {
+            payload: dict[str, Any] = {
                 "timestamp": self.sim_time.isoformat(timespec="seconds"),
                 "device_mode": "pc_simulator",
                 "fsm_state": self.fsm_state,
@@ -642,6 +652,9 @@ class ESP32SimulatorBridge:
                 },
                 "config": self.config,
             }
+            if include_history:
+                payload["history"] = self.get_telemetry_history(limit=history_limit)
+            return payload
 
     def get_telemetry_history(self, limit: int = 48) -> list[dict[str, Any]]:
         with sqlite3.connect(self.db_path) as conn:

@@ -356,3 +356,56 @@ def test_telemetry_export_and_retrain_api(client: TestClient):
     assert "/api/model/upload" in local_api_cpp
     assert "serveStatic" in local_api_cpp
     assert "esp32_production" in local_api_cpp
+
+
+# ----------------------------------------------------------------------
+# 8. Paridad Unificada ESP32/PWA, Modulos ES6 y Veracidad Documental
+# ----------------------------------------------------------------------
+def test_unified_status_contract_and_doc_truth(client: TestClient):
+    summary = json.loads((METRICS_DIR / "thesis_metrics_summary.json").read_text(encoding="utf-8"))
+    expected_model = summary["quantization"]["model_name"]
+    expected_kb = str(summary["quantization"]["int8"]["size_kb"])
+    expected_savings = str(summary["water_comparison_30d"]["ahorro_hidrico_vs_temporizador_pct"])
+
+    # 1. Endpoint unificado de baja latencia (?include_history=1)
+    res_unified = client.get("/api/status?include_history=1&history_limit=12")
+    assert res_unified.status_code == 200
+    payload = res_unified.json()
+    assert "history" in payload and isinstance(payload["history"], list)
+    assert "config" in payload and "crop_name" in payload["config"]
+    assert payload["model_info"]["model_name"] == expected_model
+
+    # 2. Al restaurar operacion normal tras un fallo, la razon en reposo debe limpiarse
+    adm_token = login_token(client, "agronomo", "2025")
+    adm_hdr = {"Authorization": f"Bearer {adm_token}"}
+    client.post("/api/simulator/scenario", headers=adm_hdr, json={"scenario": "soil_sensor_fault"})
+    res_rec = client.post("/api/simulator/scenario", headers=adm_hdr, json={"scenario": "recover_normal"})
+    assert res_rec.status_code == 200
+    assert res_rec.json()["actuator"]["reason"] != "SENSOR_FAIL_SAFE"
+
+    # 3. Servicio correcto de modulos ES6 del frontend modularizado
+    for mod_name in ("main.js", "state.js", "api.js", "ui.js", "charts.js"):
+        r_js = client.get(f"/static/js/{mod_name}")
+        assert r_js.status_code == 200
+
+    # 4. Paridad de contrato JSON en el firmware C++ del ESP32
+    local_api_cpp = (PROJECT_ROOT / "firmware_esp32" / "src" / "local_api.cpp").read_text(encoding="utf-8")
+    storage_cpp = (PROJECT_ROOT / "firmware_esp32" / "src" / "storage_rtc.cpp").read_text(encoding="utf-8")
+    assert 'doc["config"]' in local_api_cpp
+    assert 'doc["timestamp"]' in local_api_cpp
+    assert 'include_history' in local_api_cpp
+    assert '"/api/telemetry/history"' in local_api_cpp
+    assert '"/api/auth/logout"' in local_api_cpp
+    assert 'doc["items"]' in storage_cpp
+
+    # 5. Veracidad 100% entre metricas reales y toda la documentacion / SVG
+    for doc_rel in ("README.md", "docs/ARQUITECTURA_SISTEMA.md", "docs/MANUAL_TECNICO.md"):
+        content = (PROJECT_ROOT / doc_rel).read_text(encoding="utf-8")
+        assert expected_model in content, f"{doc_rel} no menciona {expected_model}"
+        assert expected_kb in content, f"{doc_rel} no coincide con tamano {expected_kb} KB"
+        assert expected_savings in content, f"{doc_rel} no coincide con ahorro {expected_savings}%"
+        assert "9.15 KB" not in content, f"{doc_rel} conserva cifra desactualizada 9.15 KB"
+        assert "32.4 %" not in content and "32.4%" not in content, f"{doc_rel} conserva cifra desactualizada 32.4%"
+
+    svg_text = (PROJECT_ROOT / "docs" / "media" / "esquema_cableado_esp32.svg").read_text(encoding="utf-8")
+    assert expected_kb in svg_text and expected_model in svg_text

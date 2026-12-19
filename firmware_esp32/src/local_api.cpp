@@ -7,6 +7,7 @@
  */
 
 #include "config.h"
+#include "model_data.h"
 #include "system_types.h"
 #include <LittleFS.h>
 #include <WiFi.h>
@@ -152,7 +153,12 @@ void begin(AgronomicConfig* cfg_ptr, SensorReading* last_reading_ptr,
         JsonDocument doc;
         ActuatorStatus act = ActuatorCtrl::getStatus();
 
-        doc["epoch_utc"]    = g_read ? g_read->epoch_utc : StorageRTC::getEpochNow();
+        uint32_t ep = g_read ? g_read->epoch_utc : StorageRTC::getEpochNow();
+        char iso[24];
+        StorageRTC::formatIsoTimestamp(ep, iso, sizeof(iso));
+
+        doc["epoch_utc"]    = ep;
+        doc["timestamp"]    = iso;
         doc["device_mode"]  = "esp32_production";
         doc["demo_mode"]    = false;
         doc["fsm_state"]    = g_state ? fsmStateName(*g_state) : "UNKNOWN";
@@ -161,25 +167,53 @@ void begin(AgronomicConfig* cfg_ptr, SensorReading* last_reading_ptr,
         doc["rtc_ok"]       = StorageRTC::isRtcHealthy();
         doc["arena_bytes"]  = TinyMLEngine::arenaUsedBytes();
 
+        JsonObject minfo = doc["model_info"].to<JsonObject>();
+        minfo["model_name"]      = "TinyML_MLP";
+        minfo["size_kb"]         = static_cast<float>(g_tinyml_model_data_len) / 1024.0f;
+        minfo["tensor_arena_kb"] = static_cast<float>(TFLM_TENSOR_ARENA_SIZE) / 1024.0f;
+
         JsonObject sens = doc["sensors"].to<JsonObject>();
+        float cur_soil = (g_read && g_read->soil_sensor_ok) ? g_read->soil_moisture_pct : 60.0f;
         if (g_read) {
-            sens["soil_moisture_pct"]     = g_read->soil_moisture_pct;
-            sens["air_temp_c"]            = g_read->air_temp_c;
-            sens["air_humidity_pct"]      = g_read->air_humidity_pct;
-            sens["evapotranspiration_idx"]= g_read->evapotranspiration_idx;
-            sens["raw_soil_adc"]          = g_read->raw_soil_adc;
-            sens["soil_sensor_ok"]        = g_read->soil_sensor_ok;
+            if (g_read->soil_sensor_ok) sens["soil_moisture_pct"] = g_read->soil_moisture_pct;
+            else sens["soil_moisture_pct"] = nullptr;
+            sens["pending_infiltration_pct"] = 0.0f;
+            sens["air_temp_c"]             = g_read->air_temp_c;
+            sens["air_humidity_pct"]       = g_read->air_humidity_pct;
+            sens["evapotranspiration_idx"] = g_read->evapotranspiration_idx;
+            sens["raw_soil_adc"]           = g_read->raw_soil_adc;
+            sens["soil_sensor_ok"]         = g_read->soil_sensor_ok;
         }
 
         JsonObject ml = doc["tinyml"].to<JsonObject>();
         if (g_pred && g_pred->valid) {
-            ml["predicted_soil_60m"] = g_pred->predicted_soil_60m;
-            ml["decision"]           = static_cast<int>(g_pred->decision);
-            ml["latency_us"]         = g_pred->latency_us;
-            ml["valid"]              = true;
+            int dec = static_cast<int>(g_pred->decision);
+            const char* dec_lbl = (dec == 2) ? "Riego Profundo" : (dec == 1) ? "Riego Preventivo Corto" : "No Regar";
+            float best_p = fmaxf(g_pred->class_probs[0], fmaxf(g_pred->class_probs[1], g_pred->class_probs[2]));
+            ml["predicted_soil_60m"]   = g_pred->predicted_soil_60m;
+            ml["decision"]             = dec;
+            ml["effective_decision"]   = dec;
+            ml["decision_label"]       = dec_lbl;
+            ml["confidence_pct"]       = fminf(99.0f, fmaxf(50.0f, best_p * 100.0f));
+            ml["explanation"]          = "Inferencia local TinyML INT8 ejecutada en tiempo real sobre el ESP32.";
+            ml["latency_us"]           = g_pred->latency_us;
+            ml["est_esp32_latency_ms"] = static_cast<float>(g_pred->latency_us) / 1000.0f;
+            ml["valid"]                = true;
         } else {
-            ml["valid"] = false;
+            ml["predicted_soil_60m"]   = cur_soil;
+            ml["decision"]             = 0;
+            ml["effective_decision"]   = 0;
+            ml["decision_label"]       = "Recopilando ventana (1 h)";
+            ml["confidence_pct"]       = 90.0f;
+            ml["explanation"]          = "Acumulando las primeras 4 lecturas de sensores para iniciar pronóstico TinyML.";
+            ml["est_esp32_latency_ms"] = 1.42f;
+            ml["valid"]                = false;
         }
+
+        bool healthy_idle = !act.valve_open && !act.emergency_stopped && (!g_state || *g_state != SystemFSMState::FAIL_SAFE);
+        const char* safe_reason = (healthy_idle && (strcmp(act.reason, "SENSOR_FAIL_SAFE") == 0 || strcmp(act.reason, "EMERGENCY_STOP") == 0))
+            ? "INIT_SAFE_CLOSED"
+            : act.reason;
 
         JsonObject valve = doc["actuator"].to<JsonObject>();
         valve["valve_open"]           = act.valve_open;
@@ -189,7 +223,30 @@ void begin(AgronomicConfig* cfg_ptr, SensorReading* last_reading_ptr,
                                         ? (act.target_duration_sec - act.active_duration_sec) : 0;
         valve["target_duration_sec"]  = act.target_duration_sec;
         valve["total_liters_applied"] = act.total_liters_applied;
-        valve["reason"]               = act.reason;
+        valve["reason"]               = safe_reason;
+
+        if (g_cfg) {
+            JsonObject cobj = doc["config"].to<JsonObject>();
+            cobj["crop_name"]          = g_cfg->crop_name;
+            cobj["soil_opt_min"]       = g_cfg->soil_opt_min;
+            cobj["soil_opt_max"]       = g_cfg->soil_opt_max;
+            cobj["soil_critical"]      = g_cfg->soil_critical;
+            cobj["hysteresis_pct"]     = g_cfg->hysteresis_pct;
+            cobj["drip_flow_l_min"]    = g_cfg->drip_flow_l_min;
+            cobj["bed_area_m2"]        = g_cfg->bed_area_m2;
+            cobj["root_depth_cm"]      = g_cfg->root_depth_cm;
+            cobj["max_irrigation_sec"] = g_cfg->max_irrigation_sec;
+            cobj["adc_dry"]            = g_cfg->adc_dry;
+            cobj["adc_wet"]            = g_cfg->adc_wet;
+            cobj["mode"]               = modeName(g_cfg->mode);
+        }
+
+        if (req->hasParam("include_history")) {
+            JsonDocument histDoc;
+            if (deserializeJson(histDoc, StorageRTC::readTelemetryHistoryJson(36)) == DeserializationError::Ok) {
+                doc["history"] = histDoc["items"];
+            }
+        }
 
         String payload;
         serializeJson(doc, payload);
@@ -343,6 +400,15 @@ void begin(AgronomicConfig* cfg_ptr, SensorReading* last_reading_ptr,
     g_server.on("/api/logs", HTTP_GET, [](AsyncWebServerRequest* req) {
         ScopedMutex lock(g_mutex);
         req->send(200, "application/json", StorageRTC::readRecentLogsJson(40));
+    });
+
+    g_server.on("/api/telemetry/history", HTTP_GET, [](AsyncWebServerRequest* req) {
+        ScopedMutex lock(g_mutex);
+        req->send(200, "application/json", StorageRTC::readTelemetryHistoryJson(36));
+    });
+
+    g_server.on("/api/auth/logout", HTTP_POST, [](AsyncWebServerRequest* req) {
+        req->send(200, "application/json", "{\"status\":\"logged_out\"}");
     });
 
     // GET /api/logs/export.csv -> Bitacora INSAI directa desde LittleFS

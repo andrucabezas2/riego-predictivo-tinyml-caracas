@@ -12,6 +12,7 @@
 #include <Wire.h>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 
 #if !SIMULATION_MODE
 #include <RTClib.h>
@@ -212,12 +213,21 @@ void appendTelemetryRow(const SensorReading& r, float time_since_irr_min) {
     f.close();
 }
 
+void formatIsoTimestamp(uint32_t epoch, char* out_buf, size_t out_len) {
+    time_t raw = static_cast<time_t>(epoch);
+    struct tm ti{};
+    gmtime_r(&raw, &ti);
+    snprintf(out_buf, out_len, "%04d-%02d-%02dT%02d:%02d:%02d",
+             ti.tm_year + 1900, ti.tm_mon + 1, ti.tm_mday,
+             ti.tm_hour, ti.tm_min, ti.tm_sec);
+}
+
 String readRecentLogsJson(size_t max_lines) {
     if (!g_fs_ok || !LittleFS.exists(AUDIT_LOG_PATH)) {
-        return "[]";
+        return "{\"items\":[]}";
     }
     File f = LittleFS.open(AUDIT_LOG_PATH, FILE_READ);
-    if (!f) return "[]";
+    if (!f) return "{\"items\":[]}";
 
     String lines[60];
     size_t cap = (max_lines > 60) ? 60 : max_lines;
@@ -237,17 +247,104 @@ String readRecentLogsJson(size_t max_lines) {
     }
     f.close();
 
-    String json = "[";
+    JsonDocument doc;
+    JsonArray arr = doc["items"].to<JsonArray>();
+    size_t total = (count < cap) ? count : cap;
+    size_t start = (count < cap) ? 0 : (count % cap);
+    // Orden descendente (mas recientes primero, igual que FastAPI)
+    for (size_t k = 0; k < total; ++k) {
+        size_t idx = (start + total - 1 - k) % cap;
+        const String& ln = lines[idx];
+        int c1 = ln.indexOf(',');
+        int c2 = (c1 > 0) ? ln.indexOf(',', c1 + 1) : -1;
+        int cLast = ln.lastIndexOf(',');
+        if (c1 <= 0 || c2 <= c1 || cLast <= c2) continue;
+
+        uint32_t ep = static_cast<uint32_t>(ln.substring(0, c1).toInt());
+        String ev = ln.substring(c1 + 1, c2);
+        String det = ln.substring(c2 + 1, cLast);
+        det.trim();
+        if (det.startsWith("\"") && det.endsWith("\"") && det.length() >= 2) {
+            det = det.substring(1, det.length() - 1);
+        }
+        float lit = ln.substring(cLast + 1).toFloat();
+
+        char iso[24];
+        formatIsoTimestamp(ep, iso, sizeof(iso));
+        JsonObject item = arr.add<JsonObject>();
+        item["id"]             = static_cast<int>(total - k);
+        item["timestamp"]      = iso;
+        item["event_type"]     = ev;
+        item["actor"]          = "esp32";
+        item["detail"]         = det;
+        item["liters_applied"] = lit;
+    }
+
+    String out;
+    serializeJson(doc, out);
+    return out;
+}
+
+String readTelemetryHistoryJson(size_t max_lines) {
+    if (!g_fs_ok || !LittleFS.exists(TELEMETRY_PATH)) {
+        return "{\"items\":[]}";
+    }
+    File f = LittleFS.open(TELEMETRY_PATH, FILE_READ);
+    if (!f) return "{\"items\":[]}";
+
+    String lines[48];
+    size_t cap = (max_lines > 48) ? 48 : max_lines;
+    size_t count = 0;
+    bool first = true;
+    while (f.available()) {
+        String line = f.readStringUntil('\n');
+        line.trim();
+        if (first) {
+            first = false;
+            continue;
+        }
+        if (line.length() > 0) {
+            lines[count % cap] = line;
+            count++;
+        }
+    }
+    f.close();
+
+    JsonDocument doc;
+    JsonArray arr = doc["items"].to<JsonArray>();
     size_t total = (count < cap) ? count : cap;
     size_t start = (count < cap) ? 0 : (count % cap);
     for (size_t i = 0; i < total; ++i) {
-        if (i > 0) json += ",";
-        String escaped = lines[(start + i) % cap];
-        escaped.replace("\"", "\\\"");
-        json += "\"" + escaped + "\"";
+        const String& ln = lines[(start + i) % cap];
+        int p1 = ln.indexOf(',');
+        int p2 = (p1 > 0) ? ln.indexOf(',', p1 + 1) : -1;
+        int p3 = (p2 > 0) ? ln.indexOf(',', p2 + 1) : -1;
+        int p4 = (p3 > 0) ? ln.indexOf(',', p3 + 1) : -1;
+        int p5 = (p4 > 0) ? ln.indexOf(',', p4 + 1) : -1;
+        if (p1 <= 0 || p2 <= p1 || p3 <= p2 || p4 <= p3 || p5 <= p4) continue;
+
+        uint32_t ep = static_cast<uint32_t>(ln.substring(0, p1).toInt());
+        float soil = ln.substring(p1 + 1, p2).toFloat();
+        float temp = ln.substring(p2 + 1, p3).toFloat();
+        float hum  = ln.substring(p3 + 1, p4).toFloat();
+        float et   = ln.substring(p4 + 1, p5).toFloat();
+        float mins = ln.substring(p5 + 1).toFloat();
+
+        char iso[24];
+        formatIsoTimestamp(ep, iso, sizeof(iso));
+        JsonObject item = arr.add<JsonObject>();
+        item["timestamp"]          = iso;
+        item["soil_moisture_pct"]  = soil;
+        item["predicted_soil_60m"] = fmaxf(15.0f, soil - 0.85f * et);
+        item["air_temp_c"]         = temp;
+        item["air_humidity_pct"]   = hum;
+        item["et_idx"]             = et;
+        item["valve_open"]         = (mins <= 15.0f) ? 1 : 0;
     }
-    json += "]";
-    return json;
+
+    String out;
+    serializeJson(doc, out);
+    return out;
 }
 
 } // namespace StorageRTC

@@ -127,14 +127,14 @@
     <rect x="520" y="150" width="160" height="84" rx="6" fill="#cbd5e1" stroke="#94a3b8" stroke-width="1.5"/>
     <text x="600" y="185" text-anchor="middle" fill="#1e293b" font-size="16" font-weight="800">ESP32-WROOM</text>
     <text x="600" y="205" text-anchor="middle" fill="#334155" font-size="11" font-weight="600">Wi-Fi AP Local · Dual Core</text>
-    <text x="600" y="222" text-anchor="middle" fill="#475569" font-size="10.5">TFLite Micro INT8 (9.15 KB)</text>
+    <text x="600" y="222" text-anchor="middle" fill="#475569" font-size="10.5">TFLite Micro INT8 (7.05 KB)</text>
 
     <!-- Internal Info Box -->
     <rect x="530" y="255" width="140" height="190" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1"/>
     <text x="600" y="280" text-anchor="middle" fill="#4ade80" font-size="12" font-weight="700">EDGE AI LOCAL</text>
-    <text x="600" y="302" text-anchor="middle" fill="#e2e8f0" font-size="11">• Conv1D INT8</text>
+    <text x="600" y="302" text-anchor="middle" fill="#e2e8f0" font-size="11">• TinyML_MLP INT8</text>
     <text x="600" y="322" text-anchor="middle" fill="#e2e8f0" font-size="11">• 12 KB Tensor Arena</text>
-    <text x="600" y="342" text-anchor="middle" fill="#e2e8f0" font-size="11">• Latencia ~1.89 ms</text>
+    <text x="600" y="342" text-anchor="middle" fill="#e2e8f0" font-size="11">• Latencia ~1.42 ms</text>
     <text x="600" y="362" text-anchor="middle" fill="#e2e8f0" font-size="11">• FSM + Watchdog</text>
     <text x="600" y="382" text-anchor="middle" fill="#e2e8f0" font-size="11">• NVS + LittleFS</text>
     <text x="600" y="408" text-anchor="middle" fill="#38bdf8" font-size="10.5" font-weight="600">LED Estado: GPIO 2</text>

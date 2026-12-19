@@ -114,7 +114,9 @@ namespace StorageRTC {
     void loadRuntimeState(float& total_liters, uint32_t& last_irr_epoch);
     void appendAuditLog(uint32_t epoch, const char* event_type, const char* detail, float liters);
     void appendTelemetryRow(const SensorReading& r, float time_since_irr_min);
+    void formatIsoTimestamp(uint32_t epoch, char* out_buf, size_t out_len);
     String readRecentLogsJson(size_t max_lines = 40);
+    String readTelemetryHistoryJson(size_t max_lines = 36);
 }
 
 namespace LocalAPI {

@@ -24,7 +24,7 @@ Puedes ejecutar todo el proyecto con el orquestador único en un solo comando:
 
 ```bash
 python run_project.py --rebuild-ml   # Regenera dataset, modelo INT8 y gráficos 300 DPI
-python run_project.py --test         # Ejecuta las 7 suites de pruebas (pytest)
+python run_project.py --test         # Ejecuta toda la suite de pruebas automatizadas (pytest)
 python run_project.py --serve        # Inicia el servidor local PWA en puerto 8000
 ```
 
@@ -93,8 +93,8 @@ Abrir en el navegador del teléfono o PC en la red local: `http://<IP-LOCAL>:800
 ### Control de Acceso por Roles (100 % Local)
 | Rol | Usuario | PIN por defecto | Permisos |
 | :--- | :---: | :---: | :--- |
-| **Operador de Campo** | `operador` | `1234` | Monitoreo en vivo, riego manual temporizado, parada de emergencia, consulta y descarga CSV de bitácora. |
-| **Agrónomo / Administrador** | `agronomo` | `2025` | Todos los permisos del operador + cambio de modo de operación, edición de umbrales agronómicos/calibración (NVS) y Laboratorio de Simulación. |
+| **Operador de Campo** | `operador` | `1234` | Monitoreo en vivo, riego manual temporizado, parada de emergencia, consulta y descarga CSV de bitácora INSAI y telemetría. |
+| **Agrónomo / Administrador** | `agronomo` | `2025` | Todos los permisos del operador + cambio de modo de operación, edición de umbrales/cama/calibración (NVS), reentrenamiento de IA en PC con actualización Wi-Fi al ESP32 y Laboratorio de Simulación. |
 
 ### Operación Diaria Recomendada
 1. **Panel Operativo:** Verifique que la insignia superior muestre `100% Local / LAN` y el estado de la máquina sea `IDLE_MONITORING`. En modo `AUTO_TINYML`, el controlador ejecuta inferencia INT8 cada 15 minutos y activa micro-pulsos preventivos sin intervención humana.

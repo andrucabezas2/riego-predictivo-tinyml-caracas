@@ -1,8 +1,13 @@
-const CACHE_NAME = "tinyml-riego-v3";
+const CACHE_NAME = "tinyml-riego-v4";
 const ASSETS = [
   "/",
   "/static/styles.css",
   "/static/app.js",
+  "/static/js/main.js",
+  "/static/js/state.js",
+  "/static/js/api.js",
+  "/static/js/ui.js",
+  "/static/js/charts.js",
   "/static/manifest.json"
 ];
 

@@ -4,27 +4,18 @@ app.py
 Servidor local FastAPI (100 % offline en LAN / Wi-Fi AP del invernadero) para
 la gestion del Sistema Predictivo de Riego TinyML.
 
-Mejoras de Seguridad y Arquitectura:
-- Hashing criptografico PBKDF2-HMAC-SHA256 para PINs locales (sin texto plano).
-- Proteccion anti-fuerza bruta (rate limiting por usuario/IP en ventana movil).
-- Sesiones con tiempo de vida (TTL) e invalidacion real en servidor (`/api/auth/logout`).
-- Validacion fisica estricta de umbrales y calibracion ADC (`adc_dry >= adc_wet + 200`).
-- Sanitizacion contra inyeccion de formulas CSV (CSV Injection) en reportes INSAI.
-- CORS restringido a origenes de red local privada (RFC 1918 / localhost).
+Arquitectura modular limpia:
+- `security.py`: PBKDF2-SHA256, tokens con TTL, rate-limiting y CSV safe.
+- `schemas.py`: Modelos Pydantic sincronizados con PWA y firmware ESP32.
+- `simulator_bridge.py`: Emulador causal TinyML INT8 + persistencia NVS/SQLite.
 """
 
 from __future__ import annotations
 
 import csv
-import hashlib
-import hmac
 import io
 import json
-import os
-import secrets
 import threading
-import time
-from pathlib import Path
 from typing import Any, Optional
 
 import httpx
@@ -33,25 +24,57 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
 
 try:
+    from user_app.backend.schemas import (
+        ConfigUpdateRequest,
+        DeployEsp32Request,
+        EmergencyRequest,
+        LoginRequest,
+        ManualIrrigateRequest,
+        ModeChangeRequest,
+        RetrainRequest,
+        ScenarioRequest,
+    )
+    from user_app.backend.security import (
+        LOCAL_USERS,
+        authenticate_local_user,
+        get_current_user,
+        require_admin,
+        reset_security_state,
+        revoke_session_token,
+        sanitize_csv_cell,
+    )
     from user_app.backend.simulator_bridge import ESP32SimulatorBridge, PROJECT_ROOT
 except ImportError:
-    from simulator_bridge import ESP32SimulatorBridge, PROJECT_ROOT
+    from schemas import (  # type: ignore
+        ConfigUpdateRequest,
+        DeployEsp32Request,
+        EmergencyRequest,
+        LoginRequest,
+        ManualIrrigateRequest,
+        ModeChangeRequest,
+        RetrainRequest,
+        ScenarioRequest,
+    )
+    from security import (  # type: ignore
+        LOCAL_USERS,
+        authenticate_local_user,
+        get_current_user,
+        require_admin,
+        reset_security_state,
+        revoke_session_token,
+        sanitize_csv_cell,
+    )
+    from simulator_bridge import ESP32SimulatorBridge, PROJECT_ROOT  # type: ignore
 
 FRONTEND_DIR = PROJECT_ROOT / "user_app" / "frontend"
 METRICS_JSON_PATH = PROJECT_ROOT / "docs" / "metrics" / "thesis_metrics_summary.json"
 
-SESSION_TTL_SECONDS = 8 * 3600  # 8 horas por turno operativo
-MAX_LOGIN_ATTEMPTS = 5
-LOCKOUT_WINDOW_SEC = 60
-PBKDF2_ITERATIONS = 120_000
-
 app = FastAPI(
     title="Invernadero Piloto Caracas - API Local TinyML",
-    version="2.0.0",
-    description="Gestion local 100% offline y segura de riego predictivo TinyML.",
+    version="3.0.0",
+    description="Gestión local 100 % offline, modular y segura de riego predictivo TinyML.",
 )
 
 app.add_middleware(
@@ -64,103 +87,7 @@ app.add_middleware(
     allow_headers=["Authorization", "Content-Type"],
 )
 
-
-def _hash_pin(pin: str, salt: bytes) -> str:
-    dk = hashlib.pbkdf2_hmac("sha256", pin.encode("utf-8"), salt, PBKDF2_ITERATIONS)
-    return dk.hex()
-
-
-def _build_user_store() -> dict[str, dict[str, Any]]:
-    op_pin = os.getenv("TINYML_OPERADOR_PIN", "1234")
-    adm_pin = os.getenv("TINYML_AGRONOMO_PIN", "2025")
-    op_salt = secrets.token_bytes(16)
-    adm_salt = secrets.token_bytes(16)
-    return {
-        "operador": {
-            "salt": op_salt,
-            "pin_hash": _hash_pin(op_pin, op_salt),
-            "role": "operador",
-            "display_name": "Operador de Campo",
-        },
-        "agronomo": {
-            "salt": adm_salt,
-            "pin_hash": _hash_pin(adm_pin, adm_salt),
-            "role": "admin",
-            "display_name": "Agrónomo / Administrador",
-        },
-    }
-
-
-LOCAL_USERS = _build_user_store()
-ACTIVE_TOKENS: dict[str, dict[str, Any]] = {}
-FAILED_LOGINS: dict[str, list[float]] = {}
-
 bridge = ESP32SimulatorBridge()
-
-
-def reset_security_state() -> None:
-    """Limpia bloqueos temporales de login (util para aislamiento en pruebas)."""
-    FAILED_LOGINS.clear()
-
-
-def _sanitize_csv_cell(value: Any) -> Any:
-    """Previene CSV Formula Injection en Excel / LibreOffice Calc."""
-    if isinstance(value, str) and value and value[0] in ("=", "+", "-", "@", "\t", "\r"):
-        return f"'{value}"
-    return value
-
-
-# ----------------------------------------------------------------------
-# Modelos Pydantic
-# ----------------------------------------------------------------------
-class LoginRequest(BaseModel):
-    username: str = Field(..., min_length=2, max_length=32, examples=["operador", "agronomo"])
-    pin: str = Field(..., min_length=4, max_length=32, examples=["1234", "2025"])
-
-
-class ManualIrrigateRequest(BaseModel):
-    duration_sec: int = Field(..., ge=5, le=600)
-
-
-class ModeChangeRequest(BaseModel):
-    mode: str = Field(..., pattern="^(AUTO_TINYML|MANUAL|MAINTENANCE)$")
-
-
-class EmergencyRequest(BaseModel):
-    active: bool
-
-
-class ConfigUpdateRequest(BaseModel):
-    crop_name: Optional[str] = Field(None, min_length=2, max_length=60)
-    soil_opt_min: Optional[float] = Field(None, ge=25.0, le=80.0)
-    soil_opt_max: Optional[float] = Field(None, ge=40.0, le=92.0)
-    soil_critical: Optional[float] = Field(None, ge=15.0, le=65.0)
-    hysteresis_pct: Optional[float] = Field(None, ge=0.5, le=10.0)
-    drip_flow_l_min: Optional[float] = Field(None, ge=0.2, le=20.0)
-    max_irrigation_sec: Optional[int] = Field(None, ge=15, le=600)
-    bed_area_m2: Optional[float] = Field(None, ge=0.2, le=500.0)
-    root_depth_cm: Optional[float] = Field(None, ge=5.0, le=80.0)
-    adc_dry: Optional[int] = Field(None, ge=500, le=4095)
-    adc_wet: Optional[int] = Field(None, ge=100, le=3800)
-
-
-class ScenarioRequest(BaseModel):
-    scenario: str = Field(
-        ...,
-        pattern="^(hot_dry_day|cloudy_humid_day|power_outage_2h|soil_sensor_fault|internet_outage|recover_normal)$",
-    )
-
-
-class RetrainRequest(BaseModel):
-    source: str = Field("baseline_dataset", pattern="^(uploaded_csv|local_db|baseline_dataset)$")
-    csv_content: Optional[str] = None
-    epochs: int = Field(25, ge=5, le=60)
-
-
-class DeployEsp32Request(BaseModel):
-    esp32_ip: str = Field("192.168.4.1", min_length=7, max_length=64)
-    admin_pin: str = Field("2025", min_length=4, max_length=32)
-
 
 RETRAIN_STATE: dict[str, Any] = {
     "running": False,
@@ -173,91 +100,23 @@ _retrain_lock = threading.Lock()
 
 
 # ----------------------------------------------------------------------
-# Dependencias de Autenticacion por Roles y Expiracion (TTL)
-# ----------------------------------------------------------------------
-def _extract_token(authorization: Optional[str]) -> str:
-    if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(status_code=401, detail="Autenticación local requerida.")
-    return authorization.replace("Bearer ", "", 1).strip()
-
-
-def get_current_user(authorization: Optional[str] = Header(None)) -> dict[str, Any]:
-    token = _extract_token(authorization)
-    session = ACTIVE_TOKENS.get(token)
-    if not session:
-        raise HTTPException(status_code=401, detail="Sesión inválida o cerrada.")
-    if time.time() > session["expires_at"]:
-        ACTIVE_TOKENS.pop(token, None)
-        raise HTTPException(status_code=401, detail="La sesión expiró. Inicia sesión nuevamente.")
-    return session
-
-
-def require_admin(user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
-    if user["role"] != "admin":
-        raise HTTPException(
-            status_code=403,
-            detail="Permiso denegado: esta acción requiere rol Administrador / Agrónomo.",
-        )
-    return user
-
-
-# ----------------------------------------------------------------------
-# Endpoints de Autenticacion y Monitoreo
+# Endpoints de Autenticacion y Monitoreo Unificado (Baja Latencia)
 # ----------------------------------------------------------------------
 @app.post("/api/auth/login")
 def login(req: LoginRequest, request: Request):
-    u_key = req.username.strip().lower()
     client_host = request.client.host if request.client else "local"
-    rate_key = f"{client_host}:{u_key}"
-
-    now = time.time()
-    attempts = [t for t in FAILED_LOGINS.get(rate_key, []) if now - t < LOCKOUT_WINDOW_SEC]
-    if len(attempts) >= MAX_LOGIN_ATTEMPTS:
-        raise HTTPException(
-            status_code=429,
-            detail="Demasiados intentos fallidos. Espera 60 segundos antes de volver a intentar.",
-        )
-
-    user_rec = LOCAL_USERS.get(u_key)
-    pin_ok = False
-    if user_rec:
-        candidate_hash = _hash_pin(req.pin.strip(), user_rec["salt"])
-        pin_ok = hmac.compare_digest(candidate_hash, user_rec["pin_hash"])
-
-    if not user_rec or not pin_ok:
-        attempts.append(now)
-        FAILED_LOGINS[rate_key] = attempts
-        raise HTTPException(status_code=401, detail="Usuario o PIN incorrecto.")
-
-    FAILED_LOGINS.pop(rate_key, None)
-
-    # Limpiar sesiones expiradas para evitar crecimiento en memoria
-    expired = [k for k, v in ACTIVE_TOKENS.items() if now > v["expires_at"]]
-    for k in expired:
-        ACTIVE_TOKENS.pop(k, None)
-
-    token = secrets.token_hex(24)
-    session = {
-        "username": u_key,
-        "role": user_rec["role"],
-        "display_name": user_rec["display_name"],
-        "expires_at": now + SESSION_TTL_SECONDS,
-    }
-    ACTIVE_TOKENS[token] = session
-    bridge.log_event("AUTH_LOGIN", f"Inicio de sesión local ({user_rec['role']})", actor=u_key)
-    return {
-        "token": token,
-        "username": u_key,
-        "role": user_rec["role"],
-        "display_name": user_rec["display_name"],
-        "expires_in_sec": SESSION_TTL_SECONDS,
-    }
+    auth_payload = authenticate_local_user(req.username, req.pin, client_host)
+    bridge.log_event(
+        "AUTH_LOGIN",
+        f"Inicio de sesión local ({auth_payload['role']})",
+        actor=auth_payload["username"],
+    )
+    return auth_payload
 
 
 @app.post("/api/auth/logout")
 def logout(authorization: Optional[str] = Header(None)):
-    token = _extract_token(authorization)
-    session = ACTIVE_TOKENS.pop(token, None)
+    session = revoke_session_token(authorization)
     if session:
         bridge.log_event("AUTH_LOGOUT", "Cierre de sesión local", actor=session["username"])
     return {"status": "logged_out"}
@@ -273,8 +132,11 @@ def get_me(user: dict[str, Any] = Depends(get_current_user)):
 
 
 @app.get("/api/status")
-def get_status():
-    return bridge.get_status()
+def get_status(
+    include_history: bool = Query(False, description="Incluye telemetria reciente en 1 sola llamada"),
+    history_limit: int = Query(36, ge=5, le=120),
+):
+    return bridge.get_status(include_history=include_history, history_limit=history_limit)
 
 
 @app.get("/api/telemetry/history")
@@ -300,13 +162,10 @@ def export_telemetry_csv(limit: int = Query(10000, ge=10, le=50000)):
     )
     mins_since = 90.0
     for r in rows:
-        if r.get("valve_open"):
-            mins_since = 0.0
-        else:
-            mins_since = min(2880.0, mins_since + 15.0)
+        mins_since = 0.0 if r.get("valve_open") else min(2880.0, mins_since + 15.0)
         writer.writerow(
             [
-                _sanitize_csv_cell(r.get("timestamp", "")),
+                sanitize_csv_cell(r.get("timestamp", "")),
                 r.get("soil_moisture_pct"),
                 r.get("air_temp_c"),
                 r.get("air_humidity_pct"),
@@ -413,10 +272,10 @@ def export_logs_csv(
         writer.writerow(
             [
                 r["id"],
-                _sanitize_csv_cell(r["timestamp"]),
-                _sanitize_csv_cell(r["event_type"]),
-                _sanitize_csv_cell(r["actor"]),
-                _sanitize_csv_cell(r["detail"]),
+                sanitize_csv_cell(r["timestamp"]),
+                sanitize_csv_cell(r["event_type"]),
+                sanitize_csv_cell(r["actor"]),
+                sanitize_csv_cell(r["detail"]),
                 r["liters_applied"],
             ]
         )

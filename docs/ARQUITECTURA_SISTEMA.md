@@ -1,7 +1,7 @@
 # Arquitectura del Sistema Predictivo de Riego Automatizado con TinyML
 
 **Trabajo Especial de Grado:** *Sistema Predictivo de Riego Automatizado con Tecnología TinyML para un Invernadero Piloto en Caracas*  
-**Cultivo objetivo:** Cilantro (*Coriandrum sativum*)  
+**Cultivo objetivo:** Cilantro (*Coriandrum sativum*) — adaptable multi-cultivo en NVS  
 **Enfoque arquitectónico:** 100 % Local (*Edge AI / Offline-First*), alineado al Decreto N.° 3.390 (Software Libre).
 
 ---
@@ -17,20 +17,20 @@ flowchart LR
     end
 
     subgraph ESP32["Microcontrolador ESP32 (Procesamiento 100% Local)"]
-        SM["SensorManager<br/>Filtro Mediana + Kalman 1D"]
-        TFLM["Motor TinyML INT8 (TFLite Micro)<br/>Conv1D 9.15 KB Flash / 12 KB Arena"]
-        FSM["Maquina de Estados Finitos (FSM)<br/>Politica Predictiva + Watchdog"]
-        NVS["Persistencia No Volatil<br/>NVS (Config) + LittleFS (Bitacora CSV)"]
+        SM["SensorManager<br/>Filtro Hampel Causal + Kalman 1D"]
+        TFLM["Motor TinyML INT8 (TFLite Micro)<br/>TinyML_MLP 7.05 KB Flash / 12 KB Arena (~1.42 ms)"]
+        FSM["Maquina de Estados Finitos (FSM)<br/>Dosificacion Dinamica + Antifungico + Watchdog"]
+        NVS["Persistencia No Volatil<br/>NVS (Config) + LittleFS (PWA + CSV + Modelo OTA)"]
         AP["Servidor REST + Wi-Fi AP Local<br/>SSID: Invernadero_Caracas_TinyML"]
     end
 
     subgraph ACTUADORES["Control Hidraulico"]
         REL["Modulo Rele Optoacoplado<br/>(GPIO 26)"]
-        VAL["Electrovalvula 12V / Bomba<br/>Linea de Micro-Goteo"]
+        VAL["Electrovalvula 12V (NC) / Bomba<br/>Linea de Micro-Goteo"]
     end
 
     subgraph USUARIO["Gestion Local Offline (LAN / AP)"]
-        PWA["PWA Responsiva (Movil / PC)<br/>Operador y Agronomo"]
+        PWA["PWA Modular Responsiva (Movil / PC)<br/>Operador y Agronomo"]
     end
 
     S1 --> SM
@@ -42,24 +42,29 @@ flowchart LR
     FSM --> REL --> VAL
     AP <--> FSM
     AP <--> NVS
-    PWA <-->|"HTTP/JSON Local (Sin Internet)"| AP
+    PWA <-->|"HTTP/JSON Unificado (Sin Internet)"| AP
 ```
 
 ---
 
-## 2. Flujo del Pipeline TinyML (Entrenamiento a Despliegue INT8)
+## 2. Flujo del Pipeline TinyML Causal v3 (Entrenamiento, Reentrenamiento y Despliegue INT8)
 
 ```mermaid
 flowchart TD
-    A["01_data_generator.py<br/>Simulador Fisico-Agronomico Caracas<br/>90 dias / 8.640 registros (15 min) + Ruido"] --> B["02_eda_preprocess.py<br/>Descarte Outliers + Mediana + Interpolacion<br/>Ventanas 4x7 (1h) + Z-Score"]
-    B --> C["scaler_params.h<br/>Constantes exactas Z-Score en C++17"]
+    P["agronomy_physics.py<br/>Modulo Unico: Fisica Climatica, Hidraulica Dinamica<br/>Reglas Multi-Cultivo y Filtro Causal Hampel-Kalman"] --> A
+    P --> B
+    P --> I
+    P --> J
+
+    A["01_data_generator.py<br/>Simulador Fisico-Agronomico Caracas<br/>90 dias / 8.640 registros (15 min) + Ruido"] --> B["02_eda_preprocess.py<br/>Filtrado 100% Causal Hampel + Kalman 1D<br/>Ventanas 4x7 (1h) + Z-Score"]
+    B --> C["scaler_params.h / scaler_params.json<br/>Constantes exactas Z-Score (C++17 y Python)"]
     B --> D["03_train_model.py<br/>Comparativa Multitarea:<br/>MLP vs Conv1D vs LSTM"]
-    D --> E["Modelo Ganador Float32<br/>TinyML_Conv1D (1.364 params)"]
+    D --> E["Modelo Ganador Float32<br/>TinyML_MLP (1.672 params, RMSE 0.63%)"]
     E --> F["04_quantize_tflm.py<br/>Full Integer Quantization INT8<br/>(Representative Dataset Caracas)"]
-    F --> G["tinyml_irrigation_int8.tflite<br/>9.15 KB (< 40 KB) | Caida Acc: 0.31%"]
-    G --> H["model_data.h<br/>Array C++ alignas(16) para ESP32"]
-    G --> I["05_evaluate_metrics.py<br/>Graficos 300 DPI + Simulacion 30 dias<br/>Ahorro Hidrico: 32.4% vs Temporizador"]
-    G --> J["simulator_bridge.py<br/>Emulador Real-Time FastAPI + SQLite"]
+    F --> G["tinyml_irrigation_int8.tflite<br/>7.05 KB (< 40 KB) | Caida Acc: 0.077% | ~1.42 ms"]
+    G --> H["model_data.h + LittleFS /model.tflite<br/>Respaldo de fabrica + Actualizacion Wi-Fi sin recompilar"]
+    G --> I["05_evaluate_metrics.py<br/>Graficos 300 DPI + Simulacion 30 dias<br/>Ahorro Hidrico: 31.2% vs Temporizador"]
+    G --> J["user_app (FastAPI Modular + PWA ES6)<br/>Emulador Real-Time + Reentrenamiento PC (retrain_pipeline.py)"]
 ```
 
 ---
@@ -69,7 +74,7 @@ flowchart TD
 ```mermaid
 stateDiagram-v2
     [*] --> BOOT_RECOVERY: Encendido / Reinicio
-    BOOT_RECOVERY --> IDLE_MONITORING: Carga NVS + RTC + Modelo INT8 OK
+    BOOT_RECOVERY --> IDLE_MONITORING: Carga NVS + RTC + Modelo INT8 (LittleFS o Fabrica) OK
     BOOT_RECOVERY --> FAIL_SAFE: Error critico TFLM
 
     IDLE_MONITORING --> TINYML_INFER: Ventana 4 lecturas lista (cada 15 min)
@@ -77,10 +82,10 @@ stateDiagram-v2
     IDLE_MONITORING --> FAIL_SAFE: >= 3 fallos consecutivos de sensor
     IDLE_MONITORING --> EMERGENCY_STOP: Boton Parada de Emergencia
 
-    TINYML_INFER --> IRRIGATING: Decision Clase 1 (45s) o Clase 2 (95s)
-    TINYML_INFER --> IDLE_MONITORING: Decision Clase 0 (No regar / Cooldown)
+    TINYML_INFER --> IRRIGATING: Dosis dinamica Preventiva (Clase 1) o Profunda (Clase 2)
+    TINYML_INFER --> IDLE_MONITORING: No regar (Clase 0 / Cooldown / Histeresis / Pausa Antifungica)
 
-    IRRIGATING --> IDLE_MONITORING: Tiempo objetivo o Watchdog alcanzado
+    IRRIGATING --> IDLE_MONITORING: Tiempo calculado o Watchdog alcanzado
     IRRIGATING --> FAIL_SAFE: Desconexion de sensor durante riego
     IRRIGATING --> EMERGENCY_STOP: Parada de Emergencia inmediata
 
@@ -94,17 +99,18 @@ stateDiagram-v2
 
 ```mermaid
 flowchart LR
-    OP(["Operador de Campo<br/>(PIN Local)"])
-    AG(["Agronomo / Administrador<br/>(PIN Local)"])
+    OP(["Operador de Campo<br/>(PIN Local PBKDF2)"])
+    AG(["Agronomo / Administrador<br/>(PIN Local PBKDF2)"])
 
-    subgraph APP["PWA Local Offline (LAN / Wi-Fi AP)"]
-        UC1["Monitorear Humedad Real<br/>y Prediccion +60 min"]
-        UC2["Activar Riego Manual<br/>Temporizado"]
+    subgraph APP["PWA Modular Local Offline (PC y Movil)"]
+        UC1["Monitorear Humedad Real,<br/>Pronostico +60 min y Explicacion IA"]
+        UC2["Activar Riego Manual<br/>Temporizado con Watchdog"]
         UC3["Activar / Liberar<br/>Parada de Emergencia"]
-        UC4["Consultar y Exportar<br/>Bitacora CSV (INSAI)"]
-        UC5["Editar Umbrales Cultivo<br/>y Calibracion ADC (NVS)"]
+        UC4["Consultar y Exportar<br/>Bitacora CSV (INSAI) y Telemetria"]
+        UC5["Editar Cultivo, Area/Raiz<br/>y Calibracion ADC (NVS)"]
         UC6["Cambiar Modo Operacion<br/>(TinyML / Manual / Mant.)"]
-        UC7["Ejecutar Laboratorio de<br/>Simulacion de Fallos"]
+        UC7["Reentrenar IA en PC y<br/>Actualizar ESP32 por Wi-Fi Local"]
+        UC8["Ejecutar Laboratorio de<br/>Simulacion de Clima y Fallos"]
     end
 
     OP --> UC1
@@ -119,4 +125,5 @@ flowchart LR
     AG --> UC5
     AG --> UC6
     AG --> UC7
+    AG --> UC8
 ```
