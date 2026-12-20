@@ -46,6 +46,7 @@ if str(PROJECT_ROOT_MOD) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT_MOD))
 
 from ml_pipeline.agronomy_physics import soil_evap_loss_per_step
+from ml_pipeline.tflite_utils import run_tflite_predictions
 
 logging.basicConfig(
     level=logging.INFO,
@@ -64,39 +65,10 @@ plt.rcParams.update(
 )
 
 
-def load_evap_function(_project_root: Path):
-    return soil_evap_loss_per_step
-
-
 def evaluate_int8_on_test(
     tflite_path: Path, X_test: np.ndarray, y_reg_mean: float, y_reg_std: float
 ) -> tuple[np.ndarray, np.ndarray]:
-    interpreter = tf.lite.Interpreter(model_path=str(tflite_path))
-    interpreter.allocate_tensors()
-    in_det = interpreter.get_input_details()[0]
-    out_dets = interpreter.get_output_details()
-    reg_det = next(d for d in out_dets if d["shape"][-1] == 1)
-    cls_det = next(d for d in out_dets if d["shape"][-1] == 3)
-
-    in_scale, in_zp = in_det["quantization"]
-    reg_scale, reg_zp = reg_det["quantization"]
-    cls_scale, cls_zp = cls_det["quantization"]
-
-    preds_reg = np.zeros(len(X_test), dtype=np.float32)
-    preds_cls = np.zeros(len(X_test), dtype=np.int32)
-
-    for i in range(len(X_test)):
-        q_in = np.clip(np.round(X_test[i : i + 1] / in_scale + in_zp), -128, 127).astype(np.int8)
-        interpreter.set_tensor(in_det["index"], q_in)
-        interpreter.invoke()
-
-        raw_reg = interpreter.get_tensor(reg_det["index"])[0][0]
-        raw_cls = interpreter.get_tensor(cls_det["index"])[0]
-
-        preds_reg[i] = ((float(raw_reg) - reg_zp) * reg_scale) * y_reg_std + y_reg_mean
-        cls_probs = (raw_cls.astype(np.float32) - cls_zp) * cls_scale
-        preds_cls[i] = int(np.argmax(cls_probs))
-
+    preds_reg, preds_cls, _ = run_tflite_predictions(tflite_path, X_test, y_reg_mean, y_reg_std)
     return preds_reg, preds_cls
 
 
@@ -110,10 +82,10 @@ def simulate_water_strategies(
     """
     Simula en lazo cerrado 30 dias de microclima de Caracas (2.880 pasos de 15 min)
     comparando:
-      1. Temporizador Fijo (07:00 y 16:00, 12 L/m2 por evento).
-      2. Reactivo por Umbral (dispara al caer debajo de 46 %, aplica 10 L/m2).
+      1. Temporizador Fijo (07:00 y 15:30, 12.5 L/m2 por evento -> 25.0 L/m2/dia).
+      2. Reactivo por Umbral (dispara al caer debajo de 43.5 %, aplica 15.0 L/m2).
       3. Sistema Predictivo TinyML INT8 (ejecuta el modelo cuantizado en cada paso
-         y aplica pulsos calibrados preventivos de 3.2 L/m2 o profundos de 6.0 L/m2).
+         y aplica pulsos calibrados preventivos de 3.0 L/m2 o profundos de 5.4 L/m2).
     Relacion fisica del sustrato (cama de cultivo piloto de 1 m2, 20 cm profundidad):
       1 L/m2 aplicado incrementa la humedad volumetrica en ~2.1 % (eficiencia goteo 90 %).
     """
@@ -391,8 +363,9 @@ def main() -> None:
 
     # --- Figura 4: Simulacion Comparativa de Consumo Hidrico (30 dias) ---
     df_truth = pd.read_csv(project_root / "data" / "raw" / "caracas_cilantro_ground_truth.csv")
-    evap_fn = load_evap_function(project_root)
-    water_summary, traj = simulate_water_strategies(df_truth, int8_path, scaler, evap_fn, sim_days=30)
+    water_summary, traj = simulate_water_strategies(
+        df_truth, int8_path, scaler, soil_evap_loss_per_step, sim_days=30
+    )
 
     fig, axes = plt.subplots(1, 2, figsize=(12.2, 4.5))
     strategies = ["Temporizador\nFijo", "Reactivo\npor Umbral", "Predictivo\nTinyML (INT8)"]

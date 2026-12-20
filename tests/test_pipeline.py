@@ -81,11 +81,21 @@ def test_dataset_dimensions_and_causal_cleaning():
 def test_esp32_generated_headers():
     scaler_h = (FW_INC_DIR / "scaler_params.h").read_text(encoding="utf-8")
     model_h = (FW_INC_DIR / "model_data.h").read_text(encoding="utf-8")
+    tinyml_cpp = (PROJECT_ROOT / "firmware_esp32" / "src" / "tinyml_engine.cpp").read_text(encoding="utf-8")
+    storage_cpp = (PROJECT_ROOT / "firmware_esp32" / "src" / "storage_rtc.cpp").read_text(encoding="utf-8")
 
     assert "TINYML_WINDOW_SIZE = 4" in scaler_h
     assert "FEATURE_MEAN" in scaler_h
+    assert "TARGET_REG_MEAN" in scaler_h and "TARGET_REG_STD" in scaler_h
     assert "g_tinyml_model_data[]" in model_h
     assert "g_tinyml_model_data_len" in model_h
+
+    # Consistencia C++17 entre scaler_params.h, tinyml_engine.cpp y storage_rtc.cpp
+    assert "TARGET_REG_MEAN" in tinyml_cpp and "TARGET_REG_STD" in tinyml_cpp
+    assert "TARGET_MOISTURE_MEAN" not in tinyml_cpp
+    assert tinyml_cpp.index("bool  g_ready") < tinyml_cpp.index("initInterpreterFromBuffer(")
+    assert "#include <ArduinoJson.h>" in storage_cpp
+    assert "MIN_VALID_EPOCH" in storage_cpp
 
 
 # ----------------------------------------------------------------------
@@ -321,12 +331,24 @@ def test_security_hardening_and_maintenance_lock(client: TestClient):
 # 7. Exportacion de Telemetria, Reentrenamiento Offline y Produccion ESP32
 # ----------------------------------------------------------------------
 def test_telemetry_export_and_retrain_api(client: TestClient):
-    # 1. Exportacion CSV de telemetria en formato exacto de entrenamiento
+    import io
+    from ml_pipeline.retrain_pipeline import _prepare_dataframe
+    from ml_pipeline.tflite_utils import build_sliding_windows
+
+    # 1. Exportacion CSV de telemetria en formato exacto de entrenamiento y compatible con _prepare_dataframe
     res_tel = client.get("/api/telemetry/export.csv")
     assert res_tel.status_code == 200
     assert "text/csv" in res_tel.headers["content-type"]
     header_line = res_tel.text.splitlines()[0]
     assert "timestamp,soil_moisture_pct,air_temp_c,air_humidity_pct" in header_line
+
+    exported_df = pd.read_csv(io.StringIO(res_tel.text))
+    # Repetir filas exportadas (>= 8 filas) para verificar pipeline real CSV exportado -> ventanas 4x7
+    while len(exported_df) < 12:
+        exported_df = pd.concat([exported_df, exported_df], ignore_index=True)
+    cleaned_exp = _prepare_dataframe(exported_df, crop_config={}, check_min_rows=False)
+    X_exp, yr_exp, yc_exp = build_sliding_windows(cleaned_exp)
+    assert X_exp.shape[1:] == (4, 7) and len(yr_exp) == len(X_exp) and len(yc_exp) == len(X_exp)
 
     # 2. Estado de reentrenamiento y control de acceso por rol (Operador -> 403)
     res_st = client.get("/api/model/retrain/status")
@@ -453,7 +475,7 @@ def test_mlops_safeguards_veto_and_leakfree_replay():
         MIN_TEST_SAMPLES_REQUIRED,
         RECOMMENDED_PROD_ROWS,
         _prepare_dataframe,
-        build_LeakFree_replay_splits,
+        build_leak_free_replay_splits,
         compute_composite_score,
         evaluate_cls2_recall_veto,
     )
@@ -495,7 +517,7 @@ def test_mlops_safeguards_veto_and_leakfree_replay():
     raw_slice = pd.read_csv(RAW_DIR / "caracas_cilantro_raw.csv").head(260).copy()
     clean_slice = _prepare_dataframe(raw_slice, crop_config={})
 
-    splits, meta = build_LeakFree_replay_splits(clean_slice, crop_config={})
+    splits, meta = build_leak_free_replay_splits(clean_slice, crop_config={})
     X_tr, _, _ = splits["train"]
     X_va, _, _ = splits["val"]
     X_te, _, _ = splits["test"]
@@ -511,3 +533,40 @@ def test_mlops_safeguards_veto_and_leakfree_replay():
     assert len(train_hashes.intersection(test_hashes)) == 0
     assert len(train_hashes.intersection(val_hashes)) == 0
     assert len(val_hashes.intersection(test_hashes)) == 0
+
+    # 4. Regresion contra bug de columnas en CSV real de 4 columnas + timestamps Unix epoch (ESP32)
+    #    y formato SQLite `local_db` (con `et_idx` y `valve_open` sin etiquetas precalculadas)
+    base_250 = pd.read_csv(RAW_DIR / "caracas_cilantro_raw.csv").head(250)
+    unix_epochs = (pd.to_datetime(base_250["timestamp"]) - pd.Timestamp("1970-01-01")) // pd.Timedelta("1s")
+    minimal_esp32_df = pd.DataFrame(
+        {
+            "timestamp": unix_epochs.astype(int),
+            "soil_moisture_pct": base_250["soil_moisture_pct"].ffill().bfill(),
+            "air_temp_c": base_250["air_temp_c"].ffill().bfill(),
+            "air_humidity_pct": base_250["air_humidity_pct"].ffill().bfill(),
+        }
+    )
+    prepared_min = _prepare_dataframe(minimal_esp32_df, crop_config={"soil_opt_min": 60.0, "soil_critical": 48.0})
+    assert "predicted_soil_moisture_60m" in prepared_min.columns
+    assert "irrigation_needed" in prepared_min.columns
+    assert "evapotranspiration_idx" in prepared_min.columns
+    assert int(prepared_min["timestamp"].iloc[0].year) == 2025
+
+    splits_min, _ = build_leak_free_replay_splits(prepared_min, crop_config={"soil_opt_min": 60.0, "soil_critical": 48.0})
+    assert splits_min["train"][0].shape[1:] == (4, 7)
+
+    # Formato SQLite `local_db` (con timestamp ISO `-04:00`, `et_idx` y `valve_open`)
+    sqlite_like_df = pd.DataFrame(
+        {
+            "timestamp": [f"2026-05-01T{(i // 4) % 24:02d}:{(i % 4) * 15:02d}:00-04:00" for i in range(245)],
+            "soil_moisture_pct": base_250["soil_moisture_pct"].iloc[:245].ffill().bfill().to_numpy(),
+            "air_temp_c": base_250["air_temp_c"].iloc[:245].ffill().bfill().to_numpy(),
+            "air_humidity_pct": base_250["air_humidity_pct"].iloc[:245].ffill().bfill().to_numpy(),
+            "et_idx": base_250["evapotranspiration_idx"].iloc[:245].ffill().bfill().to_numpy(),
+            "valve_open": [1 if i % 16 == 0 else 0 for i in range(245)],
+        }
+    )
+    prepared_sql = _prepare_dataframe(sqlite_like_df, crop_config={})
+    splits_sql, meta_sql = build_leak_free_replay_splits(prepared_sql, crop_config={})
+    assert meta_sql["replay_buffer_used"] is True
+    assert len(splits_sql["test"][0]) >= MIN_TEST_SAMPLES_REQUIRED

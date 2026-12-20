@@ -17,14 +17,22 @@ import json
 import logging
 import os
 from pathlib import Path
+import sys
 import numpy as np
 
 os.environ["TF_CPP_MIN_LOG_LEVEL"] = "2"
 
 import tensorflow as tf
 from tensorflow import keras
-from tensorflow.keras import layers
 from sklearn.metrics import accuracy_score, f1_score, mean_absolute_error, mean_squared_error, r2_score
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from ml_pipeline.tflite_utils import build_cnn1d_model, build_lstm_model, build_mlp_model
+
+__all__ = ["build_mlp_model", "build_cnn1d_model", "build_lstm_model", "train_and_evaluate"]
 
 logging.basicConfig(
     level=logging.INFO,
@@ -35,42 +43,6 @@ logger = logging.getLogger(__name__)
 SEED = 42
 np.random.seed(SEED)
 tf.random.set_seed(SEED)
-
-
-def build_mlp_model(input_shape: tuple[int, int]) -> keras.Model:
-    """Arquitectura MLP compacta 100% compatible con TFLM INT8 (< 15 KB)."""
-    inputs = keras.Input(shape=input_shape, name="sensor_window")
-    x = layers.Flatten(name="flatten")(inputs)
-    x = layers.Dense(32, activation="relu", name="dense_1")(x)
-    x = layers.Dense(20, activation="relu", name="dense_2")(x)
-
-    reg_out = layers.Dense(1, activation="linear", name="moisture_pred")(x)
-    cls_out = layers.Dense(3, activation="softmax", name="irrigation_cls")(x)
-    return keras.Model(inputs=inputs, outputs=[reg_out, cls_out], name="TinyML_MLP")
-
-
-def build_cnn1d_model(input_shape: tuple[int, int]) -> keras.Model:
-    """Arquitectura 1D-CNN compacta para patrones temporales de 4 pasos."""
-    inputs = keras.Input(shape=input_shape, name="sensor_window")
-    x = layers.Conv1D(16, kernel_size=2, activation="relu", padding="valid", name="conv1d_1")(inputs)
-    x = layers.Conv1D(16, kernel_size=2, activation="relu", padding="valid", name="conv1d_2")(x)
-    x = layers.Flatten(name="flatten")(x)
-    x = layers.Dense(16, activation="relu", name="dense_1")(x)
-
-    reg_out = layers.Dense(1, activation="linear", name="moisture_pred")(x)
-    cls_out = layers.Dense(3, activation="softmax", name="irrigation_cls")(x)
-    return keras.Model(inputs=inputs, outputs=[reg_out, cls_out], name="TinyML_Conv1D")
-
-
-def build_lstm_model(input_shape: tuple[int, int]) -> keras.Model:
-    """Arquitectura LSTM compacta de referencia academica."""
-    inputs = keras.Input(shape=input_shape, name="sensor_window")
-    x = layers.LSTM(16, name="lstm_1")(inputs)
-    x = layers.Dense(16, activation="relu", name="dense_1")(x)
-
-    reg_out = layers.Dense(1, activation="linear", name="moisture_pred")(x)
-    cls_out = layers.Dense(3, activation="softmax", name="irrigation_cls")(x)
-    return keras.Model(inputs=inputs, outputs=[reg_out, cls_out], name="TinyML_LSTM")
 
 
 def train_and_evaluate(
@@ -123,7 +95,6 @@ def train_and_evaluate(
         verbose=0,
     )
 
-    # Evaluacion en conjunto de prueba
     pred_reg_n, pred_cls_probs = model.predict(data["X_test"], verbose=0)
     pred_reg = (pred_reg_n.reshape(-1) * y_reg_std) + y_reg_mean
     pred_cls = np.argmax(pred_cls_probs, axis=1)
@@ -162,11 +133,8 @@ def train_and_evaluate(
 
 
 def main() -> None:
-    project_root = Path(__file__).resolve().parent.parent
-    proc_dir = project_root / "data" / "processed"
-    npz_path = proc_dir / "dataset_windowed.npz"
-
-    raw_npz = np.load(npz_path, allow_pickle=True)
+    proc_dir = PROJECT_ROOT / "data" / "processed"
+    raw_npz = np.load(proc_dir / "dataset_windowed.npz", allow_pickle=True)
     data = {k: raw_npz[k] for k in raw_npz.files}
     input_shape = tuple(data["X_train"].shape[1:])
 
@@ -186,9 +154,7 @@ def main() -> None:
         trained_models[name] = m
         histories[name] = hist
 
-    # Seleccionar el mejor modelo compatible con TFLM INT8 puro (MLP o Conv1D)
     tflm_candidates = [r for r in results if r["model_name"] in ("TinyML_MLP", "TinyML_Conv1D")]
-    # Puntuacion compuesta: alta accuracy, bajo RMSE y menor numero de parametros
     best_entry = max(
         tflm_candidates,
         key=lambda r: (r["test_accuracy"] + 0.5 * r["test_f1_macro"] - 0.03 * r["test_rmse_pct"]),
@@ -213,7 +179,6 @@ def main() -> None:
     (proc_dir / "training_history.json").write_text(
         json.dumps(histories[best_name], indent=2), encoding="utf-8"
     )
-
     logger.info("Modelo ganador guardado: %s -> %s", best_name, model_path)
 
 

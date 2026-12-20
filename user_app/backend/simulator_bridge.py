@@ -11,6 +11,7 @@ persistencia NVS (JSON) y bitacora auditada en SQLite.
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import sqlite3
@@ -41,6 +42,7 @@ from ml_pipeline.agronomy_physics import (
 )
 
 PROC_DIR = PROJECT_ROOT / "data" / "processed"
+logger = logging.getLogger(__name__)
 BACKEND_DIR = Path(__file__).resolve().parent
 DB_PATH = BACKEND_DIR / "greenhouse_audit.db"
 NVS_CONFIG_PATH = BACKEND_DIR / "esp32_nvs_config.json"
@@ -146,8 +148,8 @@ class ESP32SimulatorBridge:
                 cfg = DEFAULT_CONFIG.copy()
                 cfg.update(saved)
                 return cfg
-            except Exception:
-                pass
+            except (OSError, json.JSONDecodeError) as exc:
+                logger.warning("Archivo NVS local corrupto o ilegible (%s); restaurando defaults.", exc)
         self._save_nvs_config(DEFAULT_CONFIG)
         return DEFAULT_CONFIG.copy()
 
@@ -620,8 +622,8 @@ class ESP32SimulatorBridge:
                         "retrained_at_utc": q_data.get("retrained_at_utc"),
                         "backup_available": (PROC_DIR / "backup" / "tinyml_irrigation_int8.tflite").exists(),
                     }
-                except Exception:
-                    pass
+                except (OSError, json.JSONDecodeError) as exc:
+                    logger.warning("No se pudo leer quantization_report.json: %s", exc)
             payload: dict[str, Any] = {
                 "timestamp": self.sim_time.isoformat(timespec="seconds"),
                 "device_mode": "pc_simulator",

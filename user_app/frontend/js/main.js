@@ -356,10 +356,6 @@ export async function refreshStatus() {
     updateLitersPreview();
     if (state.config) updateHealthSummary(s);
 
-    const cropHdr = document.getElementById("hdr-crop");
-    if (state.config && cropHdr) {
-      cropHdr.textContent = state.config.crop_name;
-    }
     const clockStr = (s.timestamp || "").slice(11, 16) || "--:--";
     document.getElementById("hdr-clock").textContent = clockStr;
 
@@ -450,7 +446,10 @@ export async function refreshStatus() {
     if (state.activeTab === "panel" && state.config) {
       renderTelemetryCanvas(state.config, -1);
     }
-  } catch (_) {
+  } catch (err) {
+    if (state.connectionOk) {
+      console.warn("[AgroEdge] Error actualizando estado UI:", err);
+    }
     updateConnectionIndicator();
   }
 }
@@ -521,7 +520,11 @@ async function loadThesisMetrics() {
 
     document.getElementById("savings-callout").textContent =
       `En 30 días de clima en Caracas, el modelo ${q.model_name || "TinyML_MLP"} INT8 (${q.int8.size_kb} KB) ahorró ${w.ahorro_hidrico_vs_temporizador_pct}% de agua frente al temporizador fijo, eliminó los 273 episodios de sobre-riego y mantuvo el cilantro en zona óptima el ${w.predictivo_tinyml.time_in_optimal_pct}% del tiempo.`;
-  } catch (_) {}
+  } catch (err) {
+    if (state.connectionOk) {
+      console.warn("[AgroEdge] No se pudieron cargar métricas de tesis:", err);
+    }
+  }
 }
 
 // --- Auto-Simulacion Continua ---
@@ -609,7 +612,11 @@ async function pollRetrainStatus() {
         refreshStatus();
       }
     }
-  } catch (_) {}
+  } catch (err) {
+    if (state.connectionOk) {
+      console.warn("[AgroEdge] Error consultando progreso de reentrenamiento:", err);
+    }
+  }
 }
 
 // --- Enlace de Eventos DOM ---

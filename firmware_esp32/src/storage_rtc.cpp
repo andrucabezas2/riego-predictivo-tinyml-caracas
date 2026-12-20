@@ -7,6 +7,7 @@
 
 #include "config.h"
 #include "system_types.h"
+#include <ArduinoJson.h>
 #include <Preferences.h>
 #include <LittleFS.h>
 #include <Wire.h>
@@ -25,7 +26,8 @@ namespace {
 Preferences g_prefs;
 bool g_fs_ok  = false;
 bool g_rtc_ok = false;
-uint32_t g_fallback_boot_epoch = 1735732800UL; // 2025-01-01 12:00:00 VET local
+constexpr uint32_t MIN_VALID_EPOCH     = 1704067200UL; // 2024-01-01T00:00:00 (umbral anti-reloj no sincronizado)
+uint32_t g_fallback_boot_epoch         = 1735732800UL; // 2025-01-01 12:00:00 VET local
 
 constexpr char AUDIT_LOG_PATH[]    = "/audit_log.csv";
 constexpr char AUDIT_BAK_PATH[]    = "/audit_log.bak";
@@ -47,6 +49,41 @@ void initTelemetryHeader() {
         f.println("timestamp,soil_moisture_pct,air_temp_c,air_humidity_pct,evapotranspiration_idx,time_since_last_irrigation_min");
         f.close();
     }
+}
+
+void rotateFileIfNeeded(const char* path, const char* bak_path, size_t max_bytes, void (*init_header_fn)()) {
+    if (!LittleFS.exists(path)) return;
+    File chk = LittleFS.open(path, FILE_READ);
+    if (!chk) return;
+    size_t sz = chk.size();
+    chk.close();
+    if (sz >= max_bytes) {
+        if (LittleFS.exists(bak_path)) LittleFS.remove(bak_path);
+        LittleFS.rename(path, bak_path);
+        init_header_fn();
+    }
+}
+
+size_t readTailCsvLines(const char* path, String* ring_buf, size_t cap) {
+    if (!g_fs_ok || cap == 0 || !LittleFS.exists(path)) return 0;
+    File f = LittleFS.open(path, FILE_READ);
+    if (!f) return 0;
+    size_t count = 0;
+    bool is_header = true;
+    while (f.available()) {
+        String line = f.readStringUntil('\n');
+        line.trim();
+        if (is_header) {
+            is_header = false;
+            continue;
+        }
+        if (line.length() > 0) {
+            ring_buf[count % cap] = line;
+            count++;
+        }
+    }
+    f.close();
+    return count;
 }
 } // namespace
 
@@ -83,7 +120,10 @@ void begin() {
 uint32_t getEpochNow() {
 #if !SIMULATION_MODE
     if (g_rtc_ok) {
-        return g_rtc.now().unixtime();
+        uint32_t rtc_epoch = g_rtc.now().unixtime();
+        if (rtc_epoch >= MIN_VALID_EPOCH) {
+            return rtc_epoch;
+        }
     }
 #endif
     return g_fallback_boot_epoch + (millis() / 1000UL);
@@ -152,23 +192,7 @@ void loadRuntimeState(float& total_liters, uint32_t& last_irr_epoch) {
 
 void appendAuditLog(uint32_t epoch, const char* event_type, const char* detail, float liters) {
     if (!g_fs_ok) return;
-
-    // Rotacion automatica al superar 128 KB para evitar saturar LittleFS
-    if (LittleFS.exists(AUDIT_LOG_PATH)) {
-        File chk = LittleFS.open(AUDIT_LOG_PATH, FILE_READ);
-        if (chk) {
-            size_t sz = chk.size();
-            chk.close();
-            if (sz >= MAX_AUDIT_LOG_BYTES) {
-                if (LittleFS.exists(AUDIT_BAK_PATH)) {
-                    LittleFS.remove(AUDIT_BAK_PATH);
-                }
-                LittleFS.rename(AUDIT_LOG_PATH, AUDIT_BAK_PATH);
-                initLogHeader();
-                Serial.println("[STORAGE] Bitacora LittleFS rotada a /audit_log.bak (128 KB).");
-            }
-        }
-    }
+    rotateFileIfNeeded(AUDIT_LOG_PATH, AUDIT_BAK_PATH, MAX_AUDIT_LOG_BYTES, initLogHeader);
 
     File f = LittleFS.open(AUDIT_LOG_PATH, FILE_APPEND);
     if (!f) return;
@@ -185,26 +209,26 @@ void appendAuditLog(uint32_t epoch, const char* event_type, const char* detail, 
     f.close();
 }
 
+void formatIsoTimestamp(uint32_t epoch, char* out_buf, size_t out_len) {
+    uint32_t safe_epoch = (epoch >= MIN_VALID_EPOCH) ? epoch : (g_fallback_boot_epoch + (millis() / 1000UL));
+    time_t raw = static_cast<time_t>(safe_epoch);
+    struct tm ti{};
+    gmtime_r(&raw, &ti);
+    snprintf(out_buf, out_len, "%04d-%02d-%02dT%02d:%02d:%02d",
+             ti.tm_year + 1900, ti.tm_mon + 1, ti.tm_mday,
+             ti.tm_hour, ti.tm_min, ti.tm_sec);
+}
+
 void appendTelemetryRow(const SensorReading& r, float time_since_irr_min) {
     if (!g_fs_ok || !r.valid) return;
-
-    if (LittleFS.exists(TELEMETRY_PATH)) {
-        File chk = LittleFS.open(TELEMETRY_PATH, FILE_READ);
-        if (chk) {
-            size_t sz = chk.size();
-            chk.close();
-            if (sz >= MAX_TELEMETRY_BYTES) {
-                if (LittleFS.exists(TELEMETRY_BAK)) LittleFS.remove(TELEMETRY_BAK);
-                LittleFS.rename(TELEMETRY_PATH, TELEMETRY_BAK);
-                initTelemetryHeader();
-            }
-        }
-    }
+    rotateFileIfNeeded(TELEMETRY_PATH, TELEMETRY_BAK, MAX_TELEMETRY_BYTES, initTelemetryHeader);
 
     File f = LittleFS.open(TELEMETRY_PATH, FILE_APPEND);
     if (!f) return;
-    f.printf("%lu,%.2f,%.2f,%.2f,%.3f,%.1f\n",
-             static_cast<unsigned long>(r.epoch_utc),
+    char iso[24];
+    formatIsoTimestamp(r.epoch_utc, iso, sizeof(iso));
+    f.printf("%s,%.2f,%.2f,%.2f,%.3f,%.1f\n",
+             iso,
              r.soil_moisture_pct,
              r.air_temp_c,
              r.air_humidity_pct,
@@ -213,39 +237,11 @@ void appendTelemetryRow(const SensorReading& r, float time_since_irr_min) {
     f.close();
 }
 
-void formatIsoTimestamp(uint32_t epoch, char* out_buf, size_t out_len) {
-    time_t raw = static_cast<time_t>(epoch);
-    struct tm ti{};
-    gmtime_r(&raw, &ti);
-    snprintf(out_buf, out_len, "%04d-%02d-%02dT%02d:%02d:%02d",
-             ti.tm_year + 1900, ti.tm_mon + 1, ti.tm_mday,
-             ti.tm_hour, ti.tm_min, ti.tm_sec);
-}
-
 String readRecentLogsJson(size_t max_lines) {
-    if (!g_fs_ok || !LittleFS.exists(AUDIT_LOG_PATH)) {
-        return "{\"items\":[]}";
-    }
-    File f = LittleFS.open(AUDIT_LOG_PATH, FILE_READ);
-    if (!f) return "{\"items\":[]}";
-
     String lines[60];
     size_t cap = (max_lines > 60) ? 60 : max_lines;
-    size_t count = 0;
-    bool first = true;
-    while (f.available()) {
-        String line = f.readStringUntil('\n');
-        line.trim();
-        if (first) {
-            first = false;
-            continue;
-        }
-        if (line.length() > 0) {
-            lines[count % cap] = line;
-            count++;
-        }
-    }
-    f.close();
+    size_t count = readTailCsvLines(AUDIT_LOG_PATH, lines, cap);
+    if (count == 0) return "{\"items\":[]}";
 
     JsonDocument doc;
     JsonArray arr = doc["items"].to<JsonArray>();
@@ -286,29 +282,10 @@ String readRecentLogsJson(size_t max_lines) {
 }
 
 String readTelemetryHistoryJson(size_t max_lines) {
-    if (!g_fs_ok || !LittleFS.exists(TELEMETRY_PATH)) {
-        return "{\"items\":[]}";
-    }
-    File f = LittleFS.open(TELEMETRY_PATH, FILE_READ);
-    if (!f) return "{\"items\":[]}";
-
     String lines[48];
     size_t cap = (max_lines > 48) ? 48 : max_lines;
-    size_t count = 0;
-    bool first = true;
-    while (f.available()) {
-        String line = f.readStringUntil('\n');
-        line.trim();
-        if (first) {
-            first = false;
-            continue;
-        }
-        if (line.length() > 0) {
-            lines[count % cap] = line;
-            count++;
-        }
-    }
-    f.close();
+    size_t count = readTailCsvLines(TELEMETRY_PATH, lines, cap);
+    if (count == 0) return "{\"items\":[]}";
 
     JsonDocument doc;
     JsonArray arr = doc["items"].to<JsonArray>();
@@ -323,7 +300,8 @@ String readTelemetryHistoryJson(size_t max_lines) {
         int p5 = (p4 > 0) ? ln.indexOf(',', p4 + 1) : -1;
         if (p1 <= 0 || p2 <= p1 || p3 <= p2 || p4 <= p3 || p5 <= p4) continue;
 
-        uint32_t ep = static_cast<uint32_t>(ln.substring(0, p1).toInt());
+        String ts_col = ln.substring(0, p1);
+        ts_col.trim();
         float soil = ln.substring(p1 + 1, p2).toFloat();
         float temp = ln.substring(p2 + 1, p3).toFloat();
         float hum  = ln.substring(p3 + 1, p4).toFloat();
@@ -331,7 +309,12 @@ String readTelemetryHistoryJson(size_t max_lines) {
         float mins = ln.substring(p5 + 1).toFloat();
 
         char iso[24];
-        formatIsoTimestamp(ep, iso, sizeof(iso));
+        if (ts_col.indexOf('T') > 0 && ts_col.length() >= 16) {
+            snprintf(iso, sizeof(iso), "%s", ts_col.c_str());
+        } else {
+            uint32_t ep = static_cast<uint32_t>(ts_col.toInt());
+            formatIsoTimestamp(ep, iso, sizeof(iso));
+        }
         JsonObject item = arr.add<JsonObject>();
         item["timestamp"]          = iso;
         item["soil_moisture_pct"]  = soil;

@@ -15,6 +15,8 @@ from __future__ import annotations
 import csv
 import io
 import json
+from pathlib import Path
+import sys
 import threading
 from typing import Any, Optional
 
@@ -25,48 +27,30 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-try:
-    from user_app.backend.schemas import (
-        ConfigUpdateRequest,
-        DeployEsp32Request,
-        EmergencyRequest,
-        LoginRequest,
-        ManualIrrigateRequest,
-        ModeChangeRequest,
-        RetrainRequest,
-        ScenarioRequest,
-    )
-    from user_app.backend.security import (
-        LOCAL_USERS,
-        authenticate_local_user,
-        get_current_user,
-        require_admin,
-        reset_security_state,
-        revoke_session_token,
-        sanitize_csv_cell,
-    )
-    from user_app.backend.simulator_bridge import ESP32SimulatorBridge, PROJECT_ROOT
-except ImportError:
-    from schemas import (  # type: ignore
-        ConfigUpdateRequest,
-        DeployEsp32Request,
-        EmergencyRequest,
-        LoginRequest,
-        ManualIrrigateRequest,
-        ModeChangeRequest,
-        RetrainRequest,
-        ScenarioRequest,
-    )
-    from security import (  # type: ignore
-        LOCAL_USERS,
-        authenticate_local_user,
-        get_current_user,
-        require_admin,
-        reset_security_state,
-        revoke_session_token,
-        sanitize_csv_cell,
-    )
-    from simulator_bridge import ESP32SimulatorBridge, PROJECT_ROOT  # type: ignore
+_ROOT = Path(__file__).resolve().parent.parent.parent
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+from user_app.backend.schemas import (
+    ConfigUpdateRequest,
+    DeployEsp32Request,
+    EmergencyRequest,
+    LoginRequest,
+    ManualIrrigateRequest,
+    ModeChangeRequest,
+    RetrainRequest,
+    ScenarioRequest,
+)
+from user_app.backend.security import (
+    LOCAL_USERS,
+    authenticate_local_user,
+    get_current_user,
+    require_admin,
+    reset_security_state,
+    revoke_session_token,
+    sanitize_csv_cell,
+)
+from user_app.backend.simulator_bridge import ESP32SimulatorBridge, PROJECT_ROOT
 
 FRONTEND_DIR = PROJECT_ROOT / "user_app" / "frontend"
 METRICS_JSON_PATH = PROJECT_ROOT / "docs" / "metrics" / "thesis_metrics_summary.json"

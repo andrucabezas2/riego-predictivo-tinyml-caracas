@@ -1,4 +1,4 @@
-const CACHE_NAME = "tinyml-riego-v9";
+const CACHE_NAME = "tinyml-riego-v10";
 const ASSETS = [
   "/",
   "/static/styles.css",

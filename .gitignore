@@ -13,6 +13,7 @@ firmware_esp32/.pio/
 # Runtime local state
 *.db-journal
 *.db-wal
+data/processed/backup/
 .env
 
 # OS files

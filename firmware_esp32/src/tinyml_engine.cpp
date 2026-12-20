@@ -30,9 +30,13 @@ size_t              g_dynamic_model_len = 0;
 // Parametros de normalizacion dinamicos (por defecto los de fabrica en scaler_params.h)
 float g_feat_mean[TINYML_NUM_FEATURES];
 float g_feat_std[TINYML_NUM_FEATURES];
-float g_y_mean = TARGET_MOISTURE_MEAN;
-float g_y_std  = TARGET_MOISTURE_STD;
-bool  g_scaler_initialized = false;
+float g_y_mean = TARGET_REG_MEAN;
+float g_y_std  = TARGET_REG_STD;
+
+// Buffer circular de ventana deslizante (4 pasos x 7 caracteristicas)
+float g_window[TINYML_WINDOW_SIZE][TINYML_NUM_FEATURES];
+int   g_window_filled = 0;
+bool  g_ready = false;
 
 alignas(16) uint8_t g_interpreter_storage[sizeof(tflite::MicroInterpreter)];
 
@@ -49,9 +53,8 @@ void loadDefaultScaler() {
         g_feat_mean[i] = FEATURE_MEAN[i];
         g_feat_std[i]  = FEATURE_STD[i];
     }
-    g_y_mean = TARGET_MOISTURE_MEAN;
-    g_y_std  = TARGET_MOISTURE_STD;
-    g_scaler_initialized = true;
+    g_y_mean = TARGET_REG_MEAN;
+    g_y_std  = TARGET_REG_STD;
 }
 
 bool tryLoadScalerFromLittleFS() {
@@ -67,9 +70,8 @@ bool tryLoadScalerFromLittleFS() {
         g_feat_mean[i] = doc["mean"][i].as<float>();
         g_feat_std[i]  = fmaxf(1e-6f, doc["std"][i].as<float>());
     }
-    g_y_mean = doc["y_reg_mean"] | TARGET_MOISTURE_MEAN;
-    g_y_std  = fmaxf(1e-3f, doc["y_reg_std"] | TARGET_MOISTURE_STD);
-    g_scaler_initialized = true;
+    g_y_mean = doc["y_reg_mean"] | TARGET_REG_MEAN;
+    g_y_std  = fmaxf(1e-3f, doc["y_reg_std"] | TARGET_REG_STD);
     Serial.println("[TINYML] Escalador Z-Score cargado dinamicamente desde /scaler.json.");
     return true;
 }
@@ -108,11 +110,6 @@ bool initInterpreterFromBuffer(const uint8_t* model_ptr, size_t model_len, const
                   static_cast<unsigned int>(g_interpreter->arena_used_bytes()));
     return true;
 }
-
-// Buffer circular de ventana deslizante (4 pasos x 7 caracteristicas)
-float g_window[TINYML_WINDOW_SIZE][TINYML_NUM_FEATURES];
-int   g_window_filled = 0;
-bool  g_ready = false;
 
 int8_t quantizeFloatToInt8(float val, float scale, int32_t zero_point) {
     int32_t q = static_cast<int32_t>(lroundf(val / scale)) + zero_point;
