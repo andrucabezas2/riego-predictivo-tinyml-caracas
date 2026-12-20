@@ -618,6 +618,7 @@ class ESP32SimulatorBridge:
                         "r2": q_data.get("int8", {}).get("r2"),
                         "est_esp32_latency_ms": q_data.get("int8", {}).get("est_esp32_latency_ms"),
                         "retrained_at_utc": q_data.get("retrained_at_utc"),
+                        "backup_available": (PROC_DIR / "backup" / "tinyml_irrigation_int8.tflite").exists(),
                     }
                 except Exception:
                     pass

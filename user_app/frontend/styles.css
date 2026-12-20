@@ -1246,6 +1246,22 @@ th {
   border-left: 4px solid #10b981;
 }
 
+.chk-row {
+  display: flex !important;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.78rem !important;
+  font-weight: 600 !important;
+  color: var(--muted) !important;
+  cursor: pointer;
+}
+.chk-row input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  min-height: 16px;
+  accent-color: var(--accent);
+}
+
 .retrain-progress {
   margin-top: 0.75rem;
   display: flex;

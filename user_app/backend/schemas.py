@@ -53,6 +53,7 @@ class RetrainRequest(BaseModel):
     source: str = Field("baseline_dataset", pattern="^(uploaded_csv|local_db|baseline_dataset)$")
     csv_content: Optional[str] = None
     epochs: int = Field(25, ge=5, le=60)
+    force_replace: bool = False
 
 
 class DeployEsp32Request(BaseModel):

@@ -303,7 +303,9 @@ def simulator_scenario(req: ScenarioRequest, user: dict = Depends(require_admin)
 # ----------------------------------------------------------------------
 # Reentrenamiento Offline en PC y Despliegue Wi-Fi al ESP32 (Solo Agronomo)
 # ----------------------------------------------------------------------
-def _run_retrain_worker(df_raw: pd.DataFrame, crop_cfg: dict[str, Any], epochs: int, actor: str) -> None:
+def _run_retrain_worker(
+    df_raw: pd.DataFrame, crop_cfg: dict[str, Any], epochs: int, force_replace: bool, actor: str
+) -> None:
     from ml_pipeline.retrain_pipeline import retrain_from_dataframe
 
     def on_progress(pct: int, msg: str) -> None:
@@ -313,7 +315,11 @@ def _run_retrain_worker(df_raw: pd.DataFrame, crop_cfg: dict[str, Any], epochs: 
 
     try:
         report = retrain_from_dataframe(
-            df_raw, crop_config=crop_cfg, epochs=epochs, progress_cb=on_progress
+            df_raw,
+            crop_config=crop_cfg,
+            epochs=epochs,
+            force_replace=force_replace,
+            progress_cb=on_progress,
         )
         if report.get("deployed_locally"):
             bridge.reload_model_live(actor=actor)
@@ -333,8 +339,12 @@ def _run_retrain_worker(df_raw: pd.DataFrame, crop_cfg: dict[str, Any], epochs: 
 
 @app.get("/api/model/retrain/status")
 def get_retrain_status():
+    from ml_pipeline.retrain_pipeline import has_backup_model
+
     with _retrain_lock:
-        return dict(RETRAIN_STATE)
+        out = dict(RETRAIN_STATE)
+    out["backup_available"] = has_backup_model()
+    return out
 
 
 @app.post("/api/model/retrain")
@@ -377,11 +387,34 @@ def start_retrain(req: RetrainRequest, user: dict = Depends(require_admin)):
 
     t = threading.Thread(
         target=_run_retrain_worker,
-        args=(df_raw, dict(bridge.config), req.epochs, user["username"]),
+        args=(df_raw, dict(bridge.config), req.epochs, req.force_replace, user["username"]),
         daemon=True,
     )
     t.start()
     return {"status": "started", "rows_loaded": int(len(df_raw))}
+
+
+@app.post("/api/model/rollback")
+def rollback_previous_model(user: dict = Depends(require_admin)):
+    """Restaura el modelo TinyML INT8 anterior desde el respaldo automatico."""
+    from ml_pipeline.retrain_pipeline import restore_backup_model
+
+    with _retrain_lock:
+        if RETRAIN_STATE["running"]:
+            raise HTTPException(status_code=409, detail="Espera a que termine el reentrenamiento en curso.")
+
+    try:
+        restored = restore_backup_model()
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    bridge.reload_model_live(actor=user["username"])
+    bridge.log_event(
+        "MODEL_ROLLBACK",
+        f"Modelo anterior ({restored['model_name']}, {restored['size_kb']} KB) restaurado desde respaldo.",
+        actor=user["username"],
+    )
+    return restored
 
 
 @app.post("/api/model/deploy-esp32")

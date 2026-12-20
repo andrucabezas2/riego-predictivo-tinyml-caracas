@@ -409,3 +409,28 @@ def test_unified_status_contract_and_doc_truth(client: TestClient):
 
     svg_text = (PROJECT_ROOT / "docs" / "media" / "esquema_cableado_esp32.svg").read_text(encoding="utf-8")
     assert expected_kb in svg_text and expected_model in svg_text
+
+
+# ----------------------------------------------------------------------
+# 9. Campeon vs. Retador (Rechazo de Modelo Peor) y Endpoint Rollback
+# ----------------------------------------------------------------------
+def test_champion_vs_challenger_and_rollback(client: TestClient):
+    from ml_pipeline.retrain_pipeline import retrain_from_dataframe
+
+    # 1. Tomar 260 filas pero entrenar solo 1 epoca con ruido en etiquetas/suelo
+    #    para producir un Retador peor que el Campeon actual -> debe ser RECHAZADO
+    raw_df = pd.read_csv(RAW_DIR / "caracas_cilantro_raw.csv").head(260).copy()
+    tflite_path = PROC_DIR / "tinyml_irrigation_int8.tflite"
+    original_bytes = tflite_path.read_bytes()
+
+    report = retrain_from_dataframe(raw_df, epochs=1, force_replace=False)
+    assert report["gates"]["beats_or_ties_champion"] is False
+    assert report["status"] == "rejected"
+    assert report["deployed_locally"] is False
+    # El archivo activo en disco permanece 100% identico byte a byte
+    assert tflite_path.read_bytes() == original_bytes
+
+    # 2. RBAC en /api/model/rollback (Operador -> 403)
+    op_token = login_token(client, "operador", "1234")
+    res_op = client.post("/api/model/rollback", headers={"Authorization": f"Bearer {op_token}"})
+    assert res_op.status_code == 403

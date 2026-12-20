@@ -122,12 +122,17 @@ function updateRolePermissionsUI() {
     "btn-deploy-esp32",
     "select-retrain-source",
     "input-retrain-csv",
+    "chk-force-replace",
     "input-esp32-ip",
     "input-esp32-pin",
   ].forEach((id) => {
     const el = document.getElementById(id);
     if (el) el.disabled = !isAdmin;
   });
+  const btnRollback = document.getElementById("btn-rollback-model");
+  if (btnRollback) {
+    btnRollback.disabled = !(isAdmin && state.backupAvailable);
+  }
 
   const isMaint = state.config && state.config.mode === "MAINTENANCE";
   document.getElementById("maint-warning")?.classList.toggle("hidden", !isMaint);
@@ -327,6 +332,7 @@ export async function refreshStatus() {
     }
 
     if (s.model_info) {
+      state.backupAvailable = Boolean(s.model_info.backup_available);
       const archName = s.model_info.model_name || "TinyML_MLP";
       const szKb = s.model_info.size_kb != null ? Number(s.model_info.size_kb).toFixed(2) : "7.05";
       const archEl = document.getElementById("ia-arch-name");
@@ -563,19 +569,29 @@ async function pollRetrainStatus() {
     if (!st.running) {
       clearInterval(state.retrainPollTimer);
       state.retrainPollTimer = null;
+      state.backupAvailable = Boolean(st.backup_available);
+      updateRolePermissionsUI();
       if (st.error) {
         showToast(st.error, "danger");
       } else if (st.last_result) {
         const r = st.last_result;
         resBox.classList.remove("hidden");
-        const statusTitle =
-          r.status === "approved" ? "✅ Modelo Aprobado y Activado" : "⚠️ Modelo Rechazado";
+        const approved = r.status === "approved";
+        const statusTitle = approved
+          ? "✅ Retador Aprobado y Activado"
+          : "🛡️ Retador Rechazado (Se conservó el Campeón actual)";
+        const champLine = r.champion_on_new_test
+          ? `<br/>Campeón actual en estos datos: <strong>Acc ${(
+              r.champion_on_new_test.accuracy * 100
+            ).toFixed(2)} % · RMSE ${Number(r.champion_on_new_test.rmse_pct).toFixed(2)} %</strong>`
+          : "";
         resBox.innerHTML =
           `<strong>${escapeHtml(statusTitle)} (${escapeHtml(r.model_name || "TinyML")})</strong><br/>` +
-          `Registros: <strong>${Number(r.rows_used)}</strong> · Peso INT8: <strong>${Number(r.new_int8.size_kb)} KB</strong> · ` +
-          `Accuracy: <strong>${(r.new_int8.accuracy * 100).toFixed(2)} %</strong> · ` +
-          `RMSE (+1 h): <strong>${Number(r.new_int8.rmse_pct).toFixed(2)} %</strong>`;
-        showToast(r.message || "Reentrenamiento completado.");
+          `Nuevo modelo: <strong>Acc ${(r.new_int8.accuracy * 100).toFixed(2)} % · RMSE ${Number(
+            r.new_int8.rmse_pct
+          ).toFixed(2)} % · ${Number(r.new_int8.size_kb)} KB</strong> (${Number(r.rows_used)} lecturas)` +
+          champLine;
+        showToast(r.message || "Reentrenamiento completado.", approved ? "ok" : "warn");
         refreshStatus();
       }
     }
@@ -895,15 +911,29 @@ function bindEvents() {
         }
         csvContent = await fileInput.files[0].text();
       }
+      const force_replace = Boolean(document.getElementById("chk-force-replace")?.checked);
       try {
         await requestApi("/api/model/retrain", {
           method: "POST",
-          body: JSON.stringify({ source, csv_content: csvContent, epochs: 25 }),
+          body: JSON.stringify({ source, csv_content: csvContent, epochs: 25, force_replace }),
         });
         showToast("Reentrenamiento TinyML INT8 iniciado en segundo plano.");
         if (state.retrainPollTimer) clearInterval(state.retrainPollTimer);
         await pollRetrainStatus();
         state.retrainPollTimer = setInterval(pollRetrainStatus, 1500);
+      } catch (err) {
+        showToast(err.message, "danger");
+      }
+    })
+  );
+
+  const btnRollback = document.getElementById("btn-rollback-model");
+  btnRollback?.addEventListener("click", () =>
+    withButtonLoading(btnRollback, "Restaurando...", async () => {
+      try {
+        const res = await requestApi("/api/model/rollback", { method: "POST" });
+        showToast(`Modelo anterior (${res.model_name}, ${res.size_kb} KB) restaurado en vivo.`);
+        await refreshStatus();
       } catch (err) {
         showToast(err.message, "danger");
       }

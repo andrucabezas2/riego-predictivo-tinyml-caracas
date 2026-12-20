@@ -50,6 +50,7 @@ export const EVENT_LABELS = {
   EMERGENCY_CLEAR: { text: "Emergencia Liberada", cls: "ev-auto" },
   CONFIG_UPDATED: { text: "Ajustes Guardados", cls: "ev-manual" },
   MODEL_UPDATED: { text: "IA Actualizada", cls: "ev-auto" },
+  MODEL_ROLLBACK: { text: "Respaldo IA", cls: "ev-warn" },
   MODEL_DEPLOYED: { text: "IA Enviada ESP32", cls: "ev-manual" },
   SYSTEM_BOOT: { text: "Arranque Sistema", cls: "" },
   AUTH_LOGIN: { text: "Inicio de Sesión", cls: "" },

@@ -499,8 +499,8 @@
             <article class="card" id="pc-retrain-card">
               <div class="card-header">
                 <div>
-                  <h2>2. Reentrenar IA en PC y Enviar al ESP32</h2>
-                  <p class="muted">Compara arquitecturas TinyML, cuantiza a INT8, verifica compuertas (&lt; 40 KB y caída &lt; 2.5 %) y actualiza por Wi-Fi.</p>
+                  <h2>2. Reentrenar IA en PC (Campeón vs. Retador)</h2>
+                  <p class="muted">Solo reemplaza al modelo actual si el nuevo modelo lo supera o empata sobre los mismos datos de prueba (&lt; 40 KB y caída &lt; 2.5 %).</p>
                 </div>
                 <span class="meta-pill">Rol: Agrónomo</span>
               </div>
@@ -518,9 +518,19 @@
                   <small class="field-help">Columnas requeridas: <code>timestamp, soil_moisture_pct, air_temp_c, air_humidity_pct</code>.</small>
                 </div>
 
-                <button type="button" class="btn btn-primary btn-block mt-sm" id="btn-start-retrain">
-                  🧠 Iniciar Reentrenamiento TinyML INT8
-                </button>
+                <label class="chk-row mt-sm" for="chk-force-replace">
+                  <input type="checkbox" id="chk-force-replace" />
+                  <span>Forzar reemplazo aunque no supere al modelo actual</span>
+                </label>
+
+                <div class="row mt-sm">
+                  <button type="button" class="btn btn-primary grow" id="btn-start-retrain">
+                    🧠 Iniciar Reentrenamiento INT8
+                  </button>
+                  <button type="button" class="btn btn-outline" id="btn-rollback-model" title="Restaurar el modelo anterior guardado en backup">
+                    ↩️ Restaurar Anterior
+                  </button>
+                </div>
 
                 <div id="retrain-progress-box" class="retrain-progress hidden">
                   <div class="retrain-bar-track">

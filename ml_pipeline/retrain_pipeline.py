@@ -189,6 +189,7 @@ def retrain_from_dataframe(
     df_raw: pd.DataFrame,
     crop_config: dict[str, Any] | None = None,
     epochs: int = 30,
+    force_replace: bool = False,
     progress_cb: Callable[[int, str], None] | None = None,
 ) -> dict[str, Any]:
     """Ejecuta el reentrenamiento seguro completo y retorna el reporte antes/despues."""
@@ -296,13 +297,17 @@ def retrain_from_dataframe(
     conv_int8.inference_output_type = tf.int8
     int8_bytes = conv_int8.convert()
 
-    notify(85, "Validando compuertas de calidad (Flash < 40 KB, caída INT8 < 2.5 %)...")
+    notify(85, "Evaluando Campeón actual vs. Retador nuevo sobre los mismos datos...")
     fp32_metrics = _eval_tflite_model(fp32_bytes, X_test, y_reg_test, y_cls_test, y_reg_mean, y_reg_std)
     int8_metrics = _eval_tflite_model(int8_bytes, X_test, y_reg_test, y_cls_test, y_reg_mean, y_reg_std)
     int8_metrics["tensor_arena_kb"] = 12.0
-    int8_metrics["est_esp32_latency_ms"] = round(max(1.5, int8_metrics["host_latency_ms"] * 18.0), 2)
+    int8_metrics["est_esp32_latency_ms"] = round(max(1.3, int8_metrics["host_latency_ms"] * 18.0), 2)
 
     acc_drop_pct = round((fp32_metrics["accuracy"] - int8_metrics["accuracy"]) * 100.0, 3)
+    challenger_score = round(
+        int8_metrics["accuracy"] + 0.5 * int8_metrics["f1_macro"] - 0.03 * int8_metrics["rmse_pct"],
+        5,
+    )
 
     prev_report_path = PROC_DIR / "quantization_report.json"
     previous_int8 = None
@@ -312,10 +317,46 @@ def retrain_from_dataframe(
         except Exception:
             previous_int8 = None
 
+    # Evaluacion justa Campeon vs. Retador sobre el MISMO X_test_raw nuevo
+    champion_on_new_test: dict[str, Any] | None = None
+    champion_score: float | None = None
+    champ_tflite_path = PROC_DIR / "tinyml_irrigation_int8.tflite"
+    champ_scaler_path = PROC_DIR / "scaler_params.json"
+    if champ_tflite_path.exists() and champ_scaler_path.exists():
+        try:
+            old_sc = json.loads(champ_scaler_path.read_text(encoding="utf-8"))
+            old_mean = np.array(old_sc["mean"], dtype=np.float32)
+            old_std = np.where(np.array(old_sc["std"], dtype=np.float32) < 1e-6, 1.0, np.array(old_sc["std"], dtype=np.float32))
+            old_y_mean = float(old_sc["y_reg_mean"])
+            old_y_std = float(max(1e-3, old_sc["y_reg_std"]))
+            X_test_for_champ = (X_test_raw - old_mean) / old_std
+            champion_on_new_test = _eval_tflite_model(
+                champ_tflite_path.read_bytes(),
+                X_test_for_champ,
+                y_reg_test,
+                y_cls_test,
+                old_y_mean,
+                old_y_std,
+            )
+            champion_score = round(
+                champion_on_new_test["accuracy"]
+                + 0.5 * champion_on_new_test["f1_macro"]
+                - 0.03 * champion_on_new_test["rmse_pct"],
+                5,
+            )
+        except Exception:
+            champion_on_new_test = None
+            champion_score = None
+
     meets_flash = int8_metrics["size_kb"] < 40.0
     meets_drop = acc_drop_pct < 2.5
     meets_rmse = int8_metrics["rmse_pct"] < 5.0
-    approved = meets_flash and meets_drop and meets_rmse
+    beats_champion = (
+        True
+        if (champion_score is None or force_replace)
+        else (challenger_score >= champion_score - 0.002)
+    )
+    approved = meets_flash and meets_drop and meets_rmse and beats_champion
 
     result = {
         "status": "approved" if approved else "rejected",
@@ -324,6 +365,9 @@ def retrain_from_dataframe(
         "rows_used": int(len(df_clean)),
         "windows_total": int(n_total),
         "previous_int8": previous_int8,
+        "champion_on_new_test": champion_on_new_test,
+        "champion_score": champion_score,
+        "challenger_score": challenger_score,
         "new_fp32": fp32_metrics,
         "new_int8": int8_metrics,
         "accuracy_drop_pct": acc_drop_pct,
@@ -331,15 +375,25 @@ def retrain_from_dataframe(
             "flash_lt_40kb": meets_flash,
             "accuracy_drop_lt_2_5pct": meets_drop,
             "rmse_lt_5pct": meets_rmse,
+            "beats_or_ties_champion": beats_champion,
         },
         "deployed_locally": False,
         "message": "",
     }
 
     if not approved:
-        result["message"] = (
-            "Modelo rechazado por compuerta de calidad (se conservó el modelo anterior intacto)."
-        )
+        if not beats_champion and champion_on_new_test is not None:
+            result["message"] = (
+                f"Modelo rechazado (Campeón vs. Retador): el nuevo modelo "
+                f"(Acc {int8_metrics['accuracy']*100:.2f} %, RMSE {int8_metrics['rmse_pct']:.2f} %) "
+                f"rindió peor que el modelo actual "
+                f"(Acc {champion_on_new_test['accuracy']*100:.2f} %, RMSE {champion_on_new_test['rmse_pct']:.2f} %) "
+                "sobre los mismos datos. Se conservó el modelo actual."
+            )
+        else:
+            result["message"] = (
+                "Modelo rechazado por compuerta de calidad (se conservó el modelo actual intacto)."
+            )
         notify(100, result["message"])
         return result
 
@@ -392,6 +446,52 @@ def retrain_from_dataframe(
     )
     notify(100, result["message"])
     return result
+
+
+def has_backup_model() -> bool:
+    backup_dir = PROC_DIR / "backup"
+    return (
+        (backup_dir / "tinyml_irrigation_int8.tflite").exists()
+        and (backup_dir / "scaler_params.json").exists()
+    )
+
+
+def restore_backup_model() -> dict[str, Any]:
+    """Restaura el modelo INT8, escalador Z-score y headers C++ desde `data/processed/backup/`."""
+    if not has_backup_model():
+        raise FileNotFoundError("No existe un respaldo previo en data/processed/backup/.")
+
+    backup_dir = PROC_DIR / "backup"
+    for fname in ("tinyml_irrigation_int8.tflite", "scaler_params.json", "quantization_report.json"):
+        src = backup_dir / fname
+        if src.exists():
+            shutil.copy2(src, PROC_DIR / fname)
+
+    int8_bytes = (PROC_DIR / "tinyml_irrigation_int8.tflite").read_bytes()
+    sc = json.loads((PROC_DIR / "scaler_params.json").read_text(encoding="utf-8"))
+    q_rep = (
+        json.loads((PROC_DIR / "quantization_report.json").read_text(encoding="utf-8"))
+        if (PROC_DIR / "quantization_report.json").exists()
+        else {}
+    )
+    model_name = q_rep.get("model_name", "TinyML_MLP")
+
+    mod_eda = _load_module("eda_preprocess", PROJECT_ROOT / "ml_pipeline" / "02_eda_preprocess.py")
+    mod_eda.export_scaler_header(
+        np.array(sc["mean"], dtype=np.float32),
+        np.array(sc["std"], dtype=np.float32),
+        float(sc["y_reg_mean"]),
+        float(sc["y_reg_std"]),
+        FW_INC_DIR / "scaler_params.h",
+    )
+    _export_model_c_header(int8_bytes, FW_INC_DIR / "model_data.h", model_name=model_name)
+
+    return {
+        "status": "restored",
+        "model_name": model_name,
+        "size_kb": round(len(int8_bytes) / 1024.0, 2),
+        "int8_metrics": q_rep.get("int8", {}),
+    }
 
 
 def retrain_from_csv_text(
