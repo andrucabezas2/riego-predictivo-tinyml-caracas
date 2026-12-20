@@ -53,7 +53,7 @@ A diferencia de un riego tradicional que solo enciende el agua a horas fijas o e
    - `Clase 0` — **No regar** (o activar *pausa nocturna antifúngica* / *histéresis* / *cooldown* de infiltración).
    - `Clase 1` — **Riego preventivo corto** (calcula dinámicamente los segundos y litros exactos según área de cama, profundidad de raíz y caudal de goteros antes de caer del rango ideal).
    - `Clase 2` — **Riego profundo** (reposición inmediata cuando se proyecta cercanía al umbral crítico).
-5. **Se controla desde celular o PC sin internet**, con una **PWA modular y ultrarrápida** adaptada tanto a escritorio como a móvil (barra de navegación inferior estilo app nativa, gráficas Retina/HiDPI, notificaciones flotantes sin saltos y exportación CSV sanitizada para **INSAI**).
+5. **Se controla desde celular o PC sin internet**, con una **PWA modular estilo AgroLab Precision** (barra lateral oscura en escritorio, barra inferior nativa en móvil, medidor circular en vivo, **Modo Claro y Modo Oscuro en 1 clic**, gráficas Retina/HiDPI y exportación CSV sanitizada para **INSAI**).
 
 ---
 
@@ -71,21 +71,21 @@ Recorrido real por el sistema ejecutándose **100 % local** (panel en vivo, acce
 <details>
 <summary>🖼️ Ver capturas individuales de cada pantalla (clic para desplegar)</summary>
 
-| Panel Operativo en Vivo (TinyML) | Riego Manual Temporizado |
+| Panel AgroLab Claro (Sidebar + Anillo Circular) | Modo Oscuro Esmeralda OLED (1 Clic) |
 | :---: | :---: |
-| ![Panel Operativo](docs/media/screenshots/03_panel_operativo.png) | ![Riego Manual](docs/media/screenshots/04_riego_manual.png) |
+| ![Panel Operativo](docs/media/screenshots/03_panel_operativo.png) | ![Modo Oscuro](docs/media/screenshots/10_modo_oscuro.png) |
 
-| Parada de Emergencia | Cultivo, Plantillas y Calibración NVS |
+| Riego Manual Temporizado | Parada de Emergencia |
 | :---: | :---: |
-| ![Parada de Emergencia](docs/media/screenshots/05_parada_emergencia.png) | ![Cultivo y Ajustes](docs/media/screenshots/06_cultivo_ajustes.png) |
+| ![Riego Manual](docs/media/screenshots/04_riego_manual.png) | ![Parada de Emergencia](docs/media/screenshots/05_parada_emergencia.png) |
 
-| Bitácora INSAI y Exportación CSV | Gestión de Modelo IA y Reentrenamiento PC |
+| Cultivo, Plantillas y Calibración NVS | Bitácora INSAI y Exportación CSV |
 | :---: | :---: |
-| ![Bitácora INSAI](docs/media/screenshots/07_historial_insai.png) | ![Modelo IA y Reentrenamiento](docs/media/screenshots/09_modelo_ia_reentrenar.png) |
+| ![Cultivo y Ajustes](docs/media/screenshots/06_cultivo_ajustes.png) | ![Bitácora INSAI](docs/media/screenshots/07_historial_insai.png) |
 
-| Laboratorio de Fallos (`FAIL_SAFE`) y Ahorro | |
+| Gestión de Modelo IA y Reentrenamiento PC | Laboratorio de Fallos (`FAIL_SAFE`) y Ahorro |
 | :---: | :---: |
-| ![Laboratorio Fail-Safe](docs/media/screenshots/08_pruebas_failsafe.png) | |
+| ![Modelo IA y Reentrenamiento](docs/media/screenshots/09_modelo_ia_reentrenar.png) | ![Laboratorio Fail-Safe](docs/media/screenshots/08_pruebas_failsafe.png) |
 
 </details>
 
@@ -231,8 +231,8 @@ En **producción**, el ESP32 opera **100 % autónomo sin ninguna PC encendida ni
 | :---: | :---: |
 | ![Producción PC Panel](docs/media/screenshots/prod_pc_panel.png) | ![Producción PC Modelo IA](docs/media/screenshots/prod_pc_modelo_ia.png) |
 
-### 📱 Vista Móvil Nativa en Teléfono del Operador (Barra Inferior + Tarjetas Adaptativas)
-| Monitoreo Compacto con Barra Inferior | Controles, Gráfica HiDPI y Bitácora Móvil |
+### 📱 Vista Móvil Nativa en Teléfono del Operador (Modo Claro y Modo Oscuro)
+| Monitoreo en Vivo con Anillo Circular (Claro) | Bitácora INSAI en Tarjetas (Modo Oscuro) |
 | :---: | :---: |
 | <img src="docs/media/screenshots/prod_movil_panel.png" alt="Producción Móvil Panel" width="320" /> | <img src="docs/media/screenshots/prod_movil_control.png" alt="Producción Móvil Control" width="320" /> |
 

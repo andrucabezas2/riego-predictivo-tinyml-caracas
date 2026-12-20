@@ -1,4 +1,4 @@
-// Controlador principal modular de la PWA 100% Offline (PC y Movil)
+// Controlador principal modular de la PWA 100% Offline — Tema AgroLab Precision + Modo Oscuro
 import { state, FSM_LABELS, REASON_LABELS, EVENT_LABELS, clearLocalSession } from "./state.js";
 import { apiFetch } from "./api.js";
 import { escapeHtml, showToast, withButtonLoading, updateConnectionIndicator } from "./ui.js";
@@ -18,6 +18,28 @@ function requestApi(url, options = {}) {
   });
 }
 
+// --- Tema Claro / Modo Oscuro Persistente ---
+function applyTheme(theme) {
+  const clean = theme === "dark" ? "dark" : "light";
+  document.documentElement.setAttribute("data-theme", clean);
+  localStorage.setItem("tinyml_theme", clean);
+
+  const btn = document.getElementById("btn-theme-toggle");
+  if (btn) {
+    btn.textContent = clean === "dark" ? "☀️ Claro" : "🌙 Oscuro";
+  }
+  const metaTheme = document.getElementById("meta-theme-color");
+  if (metaTheme) {
+    metaTheme.setAttribute("content", clean === "dark" ? "#08120e" : "#0d1f17");
+  }
+  if (state.config) {
+    renderTelemetryCanvas(state.config, -1);
+  }
+  if (lastSavingsData?.water_comparison_30d) {
+    renderSavingsChart(lastSavingsData.water_comparison_30d);
+  }
+}
+
 // --- Modal de Acceso Local ---
 function openLoginModal(hintMsg, preselectRole) {
   if (preselectRole) {
@@ -33,7 +55,7 @@ function closeLoginModal() {
   document.getElementById("auth-modal").classList.add("hidden");
 }
 
-// --- Navegacion Unificada (Barra Superior PC + Barra Inferior Movil) ---
+// --- Navegacion Unificada (Sidebar Izquierdo PC + Barra Inferior Movil) ---
 function switchTab(tabName) {
   state.activeTab = tabName;
   document.querySelectorAll(".tab, .bottom-nav-btn").forEach((b) => {
@@ -52,10 +74,17 @@ function switchTab(tabName) {
   }
 }
 
+function syncSegmentedModeButtons(modeValue) {
+  document.querySelectorAll(".seg-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.mode === modeValue);
+  });
+}
+
 // --- Permisos Visuales segun Rol y Modo Produccion ---
 function updateRolePermissionsUI() {
   const btn = document.getElementById("btn-auth-toggle");
   const guestBanner = document.getElementById("guest-banner");
+  const sbRole = document.getElementById("sb-role-meta");
   const isAdmin = Boolean(state.token && state.role === "admin");
   const isLogged = Boolean(state.token);
 
@@ -64,10 +93,12 @@ function updateRolePermissionsUI() {
     btn.textContent = `${roleLabel} · Salir`;
     btn.classList.add("is-logged");
     guestBanner.classList.add("hidden");
+    if (sbRole) sbRole.textContent = `Sesión: ${roleLabel}`;
   } else {
     btn.textContent = "Iniciar Sesión";
     btn.classList.remove("is-logged");
     guestBanner.classList.remove("hidden");
+    if (sbRole) sbRole.textContent = "Sesión: Modo Consulta";
   }
 
   document.getElementById("config-lock-banner")?.classList.toggle("hidden", isAdmin);
@@ -76,6 +107,9 @@ function updateRolePermissionsUI() {
 
   document.getElementById("select-mode").disabled = !isAdmin;
   document.getElementById("btn-set-mode").disabled = !isAdmin;
+  document.querySelectorAll(".seg-btn").forEach((b) => {
+    b.disabled = !isAdmin;
+  });
 
   document.querySelectorAll("#form-config input, #btn-save-config, .preset-btn").forEach((el) => {
     el.disabled = !isAdmin;
@@ -112,7 +146,7 @@ function updateRolePermissionsUI() {
   if (iaPill) iaPill.textContent = isProd ? "ESP32 Producción" : "Estación PC";
   const netBadge = document.getElementById("badge-network");
   if (netBadge) {
-    netBadge.textContent = isProd ? "ESP32 Producción · Wi-Fi Local" : "100 % Local · Sin Internet";
+    netBadge.textContent = isProd ? "● ESP32 Producción · Wi-Fi Local" : "● 100 % Local · Sin Internet";
   }
 }
 
@@ -121,6 +155,53 @@ function updateLitersPreview() {
   const flow = state.config ? Number(state.config.drip_flow_l_min) : 1.8;
   const liters = (flow / 60.0) * sec;
   document.getElementById("manual-liters-preview").textContent = `≈ ${liters.toFixed(2)} L`;
+
+  // Actualizar subtitulos de litros en los 3 chips rapidos
+  document.querySelectorAll("[data-chip-liters]").forEach((el) => {
+    const cSec = parseInt(el.dataset.chipLiters, 10) || 0;
+    el.textContent = `${((flow / 60.0) * cSec).toFixed(2)} L`;
+  });
+}
+
+// --- Anillo Circular SVG de Humedad en Raices ---
+function updateSoilCircularRing(soil, cfg, fsmState) {
+  const arc = document.getElementById("soil-ring-arc");
+  const txt = document.getElementById("soil-ring-text");
+  const statusEl = document.getElementById("soil-ring-status");
+  if (!arc || !txt || !statusEl || !cfg) return;
+
+  const CIRCUMFERENCE = 251.3;
+  if (soil === null || soil === undefined || fsmState === "FAIL_SAFE") {
+    arc.setAttribute("stroke-dasharray", `0 ${CIRCUMFERENCE}`);
+    arc.style.stroke = "#ef4444";
+    txt.textContent = "ERR";
+    statusEl.textContent = "⚠️ Revisar sensor";
+    statusEl.className = "soil-opt-status danger";
+    return;
+  }
+
+  const pct = Math.max(0, Math.min(100, Number(soil)));
+  const filled = (pct / 100) * CIRCUMFERENCE;
+  arc.setAttribute("stroke-dasharray", `${filled.toFixed(1)} ${CIRCUMFERENCE}`);
+  txt.textContent = `${Math.round(pct)}%`;
+
+  if (pct < cfg.soil_critical) {
+    arc.style.stroke = "#ef4444";
+    statusEl.textContent = "🔥 Nivel Crítico (<" + cfg.soil_critical + "%)";
+    statusEl.className = "soil-opt-status danger";
+  } else if (pct < cfg.soil_opt_min) {
+    arc.style.stroke = "#f59e0b";
+    statusEl.textContent = "💧 Bajo el óptimo (" + cfg.soil_opt_min + "%)";
+    statusEl.className = "soil-opt-status warn";
+  } else if (pct > cfg.soil_opt_max) {
+    arc.style.stroke = "#0284c7";
+    statusEl.textContent = "🌊 Sustrato saturado";
+    statusEl.className = "soil-opt-status warn";
+  } else {
+    arc.style.stroke = "#10b981";
+    statusEl.textContent = `✓ Zona Óptima (${cfg.soil_opt_min}–${cfg.soil_opt_max}%)`;
+    statusEl.className = "soil-opt-status";
+  }
 }
 
 // --- Resumen Agronomico Visual ---
@@ -153,6 +234,8 @@ function updateHealthSummary(s) {
     marker.style.display = "none";
   }
   markerPred.style.left = `${toPct(pred)}%`;
+
+  updateSoilCircularRing(soil, cfg, s.fsm_state);
 
   card.className = "card health-card";
   if (s.fsm_state === "EMERGENCY_STOP") {
@@ -245,14 +328,21 @@ export async function refreshStatus() {
 
     if (s.model_info) {
       const archName = s.model_info.model_name || "TinyML_MLP";
+      const szKb = s.model_info.size_kb != null ? Number(s.model_info.size_kb).toFixed(2) : "7.05";
       const archEl = document.getElementById("ia-arch-name");
       const szEl = document.getElementById("ia-size-kb");
       const accEl = document.getElementById("ia-acc-pct");
       const rmseEl = document.getElementById("ia-rmse-pct");
+      const sbModel = document.getElementById("sb-model-meta");
       if (archEl) archEl.textContent = archName;
-      if (szEl && s.model_info.size_kb != null) szEl.textContent = `${Number(s.model_info.size_kb).toFixed(2)} KB`;
-      if (accEl && s.model_info.accuracy != null) accEl.textContent = `${(s.model_info.accuracy * 100).toFixed(2)} %`;
-      if (rmseEl && s.model_info.rmse_pct != null) rmseEl.textContent = `${Number(s.model_info.rmse_pct).toFixed(2)} %`;
+      if (szEl) szEl.textContent = `${szKb} KB`;
+      if (sbModel) sbModel.textContent = `${archName} INT8 (${szKb} KB)`;
+      if (accEl && s.model_info.accuracy != null) {
+        accEl.textContent = `${(s.model_info.accuracy * 100).toFixed(2)} %`;
+      }
+      if (rmseEl && s.model_info.rmse_pct != null) {
+        rmseEl.textContent = `${Number(s.model_info.rmse_pct).toFixed(2)} %`;
+      }
     }
 
     updateRolePermissionsUI();
@@ -277,7 +367,7 @@ export async function refreshStatus() {
 
     const soilVal = s.sensors?.soil_moisture_pct;
     document.getElementById("kpi-soil").textContent =
-      soilVal !== null && soilVal !== undefined ? `${ Number(soilVal).toFixed(1) } %` : "Sin señal";
+      soilVal !== null && soilVal !== undefined ? `${Number(soilVal).toFixed(1)} %` : "Sin señal";
 
     const infilEl = document.getElementById("kpi-infiltration");
     const pend = Number(s.sensors?.pending_infiltration_pct || 0);
@@ -290,7 +380,7 @@ export async function refreshStatus() {
 
     if (state.config) {
       document.getElementById("kpi-soil-range").textContent =
-        `Ideal: ${state.config.soil_opt_min}–${state.config.soil_opt_max} % · Crítico: <${state.config.soil_critical} %`;
+        `Ideal: ${state.config.soil_opt_min}–${state.config.soil_opt_max}% · Crítico: <${state.config.soil_critical}%`;
     }
 
     const predVal = Number(s.tinyml?.predicted_soil_60m ?? soilVal ?? 60);
@@ -301,17 +391,24 @@ export async function refreshStatus() {
     document.getElementById("kpi-ai-explain").textContent =
       s.tinyml?.explanation || "Pronóstico local ejecutado con TinyML INT8.";
 
-    const latMs = s.tinyml?.est_esp32_latency_ms ?? s.tinyml?.latency_ms ?? 1.42;
-    document.getElementById("meta-latency").textContent = `IA local: ${Number(latMs).toFixed(2)} ms`;
+    const latMs = Number(s.tinyml?.est_esp32_latency_ms ?? s.tinyml?.latency_ms ?? 1.42).toFixed(2);
+    document.getElementById("meta-latency").textContent = `IA: ${latMs} ms`;
+    const sbLat = document.getElementById("sb-latency-meta");
+    if (sbLat) sbLat.textContent = `Latencia ESP32: ~${latMs} ms`;
 
     if (s.sensors && s.sensors.air_temp_c != null) {
       document.getElementById("kpi-env").textContent =
-        `${Number(s.sensors.air_temp_c).toFixed(1)} °C · ${Number(s.sensors.air_humidity_pct).toFixed(0)} % HR`;
+        `${Number(s.sensors.air_temp_c).toFixed(1)} °C · ${Number(s.sensors.air_humidity_pct).toFixed(0)}%`;
       document.getElementById("kpi-et").textContent =
-        `Evaporación ET: ${Number(s.sensors.evapotranspiration_idx).toFixed(2)} · Cama ${state.config?.bed_area_m2 || 1} m²`;
+        `Evaporación ET: ${Number(s.sensors.evapotranspiration_idx).toFixed(2)} · Cama ${
+          state.config?.bed_area_m2 || 1
+        } m²`;
     }
 
-    document.getElementById("kpi-valve").textContent = s.actuator?.valve_open ? "Abierta 💧" : "Cerrada";
+    const valveEl = document.getElementById("kpi-valve");
+    valveEl.textContent = s.actuator?.valve_open ? "Abierta 💧" : "● Cerrada";
+    valveEl.classList.toggle("open", Boolean(s.actuator?.valve_open));
+
     const cBox = document.getElementById("valve-countdown-box");
     if (s.actuator?.valve_open && s.actuator.remaining_sec > 0) {
       state.valveCountdown = {
@@ -327,9 +424,11 @@ export async function refreshStatus() {
 
     const friendlyReason = REASON_LABELS[s.actuator?.reason] || s.actuator?.reason || "En reposo";
     document.getElementById("kpi-liters").textContent =
-      `Total aplicado: ${Number(s.actuator?.total_liters_applied || 0).toFixed(2)} L · ${friendlyReason}`;
+      `Hoy: ${Number(s.actuator?.total_liters_applied || 0).toFixed(2)} L · ${friendlyReason}`;
 
     document.getElementById("select-mode").value = s.mode;
+    syncSegmentedModeButtons(s.mode);
+
     document.getElementById("btn-emergency").classList.toggle("hidden", Boolean(s.actuator?.emergency_stopped));
     document.getElementById("btn-clear-emergency").classList.toggle("hidden", !s.actuator?.emergency_stopped);
 
@@ -484,6 +583,12 @@ async function pollRetrainStatus() {
 
 // --- Enlace de Eventos DOM ---
 function bindEvents() {
+  // Toggle Modo Claro / Oscuro
+  document.getElementById("btn-theme-toggle")?.addEventListener("click", () => {
+    const current = document.documentElement.getAttribute("data-theme") || "light";
+    applyTheme(current === "dark" ? "light" : "dark");
+  });
+
   document.querySelectorAll(".tab, .bottom-nav-btn").forEach((btn) => {
     btn.addEventListener("click", () => switchTab(btn.dataset.tab));
   });
@@ -555,7 +660,29 @@ function bindEvents() {
     });
   });
 
-  // Pildoras rapidas de riego manual
+  // Switch segmentado AgroLab + sincronizacion con <select id="select-mode">
+  document.querySelectorAll(".seg-btn").forEach((segBtn) => {
+    segBtn.addEventListener("click", async () => {
+      const mode = segBtn.dataset.mode;
+      document.getElementById("select-mode").value = mode;
+      syncSegmentedModeButtons(mode);
+      if (state.token && state.role === "admin") {
+        try {
+          await requestApi("/api/control/mode", { method: "POST", body: JSON.stringify({ mode }) });
+          showToast("Modo de operación actualizado en NVS.");
+          await refreshStatus();
+        } catch (err) {
+          showToast(err.message, "danger");
+        }
+      }
+    });
+  });
+
+  document.getElementById("select-mode").addEventListener("change", (e) => {
+    syncSegmentedModeButtons(e.target.value);
+  });
+
+  // Chips rapidos de riego manual
   document.querySelectorAll(".pill-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       document.querySelectorAll(".pill-btn").forEach((b) => b.classList.remove("active"));
@@ -733,7 +860,7 @@ function bindEvents() {
             method: "POST",
             body: JSON.stringify({ scenario: btn.dataset.scenario }),
           });
-          showToast("Escenario aplicado. Revisa la reacción de la IA en el Panel Principal.");
+          showToast("Escenario aplicado. Revisa la reacción de la IA en Telemetría en Vivo.");
           await refreshStatus();
         } catch (err) {
           showToast(err.message, "danger");
@@ -802,7 +929,7 @@ function bindEvents() {
   bindTelemetryChartInteractions();
 }
 
-// --- Temporizadores de 1 s (Cuenta regresiva de valvula e indicador de sincronizacion) ---
+// --- Temporizadores de 1 s ---
 setInterval(() => {
   updateConnectionIndicator();
   const box = document.getElementById("valve-countdown-box");
@@ -824,7 +951,12 @@ setInterval(() => {
     `Cierre automático en ${state.valveCountdown.remaining} s`;
 }, 1000);
 
-// --- Arranque Inteligente con Pausa en Segundo Plano ---
+// --- Arranque ---
+const initialTheme =
+  new URLSearchParams(window.location.search).get("theme") ||
+  localStorage.getItem("tinyml_theme") ||
+  "light";
+applyTheme(initialTheme);
 bindEvents();
 updateRolePermissionsUI();
 refreshStatus();

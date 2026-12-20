@@ -1,12 +1,16 @@
-// Motor de graficos Canvas 2D con nitidez Retina/HiDPI (devicePixelRatio) y redimensionamiento fluido
+// Motor de graficos Canvas 2D con nitidez Retina/HiDPI y paleta adaptativa Claro / Oscuro
 import { state } from "./state.js";
 import { escapeHtml } from "./ui.js";
+
+function isDarkMode() {
+  return document.documentElement.getAttribute("data-theme") === "dark";
+}
 
 function setupHiDPICanvas(canvas, minCssHeight = 240) {
   const dpr = Math.min(window.devicePixelRatio || 1, 3);
   const rect = canvas.getBoundingClientRect();
-  const cssW = Math.max(260, Math.floor(rect.width || canvas.clientWidth || 540));
-  const cssH = Math.max(190, minCssHeight);
+  const cssW = Math.max(260, Math.floor(rect.width || canvas.clientWidth || 560));
+  const cssH = Math.max(195, minCssHeight);
 
   const targetW = Math.round(cssW * dpr);
   const targetH = Math.round(cssH * dpr);
@@ -25,7 +29,36 @@ export function renderTelemetryCanvas(cfg, hoverIdx = -1) {
   if (!canvas || !cfg) return;
   const items = state.telemetryItems || [];
   const isCompact = window.innerWidth < 600;
-  const { ctx, w, h } = setupHiDPICanvas(canvas, isCompact ? 215 : 255);
+  const dark = isDarkMode();
+  const { ctx, w, h } = setupHiDPICanvas(canvas, isCompact ? 215 : 265);
+
+  const palette = dark
+    ? {
+        optFill: "rgba(16, 185, 129, 0.12)",
+        gridLine: "rgba(110, 231, 183, 0.12)",
+        axisTxt: "#88a898",
+        critLine: "#f87171",
+        irrLine: "rgba(56, 189, 248, 0.32)",
+        irrDot: "#38bdf8",
+        areaTop: "rgba(74, 222, 128, 0.25)",
+        areaBot: "rgba(74, 222, 128, 0.0)",
+        realStroke: "#4ade80",
+        predStroke: "#38bdf8",
+        crosshair: "rgba(236, 253, 245, 0.35)",
+      }
+    : {
+        optFill: "rgba(16, 185, 129, 0.13)",
+        gridLine: "#e4ede8",
+        axisTxt: "#566d61",
+        critLine: "#ef4444",
+        irrLine: "rgba(2, 132, 199, 0.28)",
+        irrDot: "#0284c7",
+        areaTop: "rgba(5, 150, 105, 0.20)",
+        areaBot: "rgba(5, 150, 105, 0.01)",
+        realStroke: "#0f291e",
+        predStroke: "#ef4444",
+        crosshair: "rgba(15, 41, 30, 0.32)",
+      };
 
   ctx.clearRect(0, 0, w, h);
 
@@ -41,13 +74,13 @@ export function renderTelemetryCanvas(cfg, hoverIdx = -1) {
   // Franja optima del cultivo
   const yOptTop = mapY(cfg.soil_opt_max);
   const yOptBot = mapY(cfg.soil_opt_min);
-  ctx.fillStyle = "rgba(45, 106, 79, 0.13)";
+  ctx.fillStyle = palette.optFill;
   ctx.fillRect(pad.l, yOptTop, plotW, yOptBot - yOptTop);
 
   // Lineas guia horizontales
-  ctx.strokeStyle = "#e5ede8";
+  ctx.strokeStyle = palette.gridLine;
   ctx.lineWidth = 1;
-  ctx.fillStyle = "#52635a";
+  ctx.fillStyle = palette.axisTxt;
   ctx.font = "600 11px system-ui, -apple-system, sans-serif";
   [30, Math.round(cfg.soil_critical), Math.round(cfg.soil_opt_min), Math.round(cfg.soil_opt_max)].forEach((val) => {
     const y = mapY(val);
@@ -59,8 +92,8 @@ export function renderTelemetryCanvas(cfg, hoverIdx = -1) {
   });
 
   // Umbral critico de estres hidrico
-  ctx.strokeStyle = "#dc2626";
-  ctx.lineWidth = 1.25;
+  ctx.strokeStyle = palette.critLine;
+  ctx.lineWidth = 1.3;
   ctx.setLineDash([4, 4]);
   ctx.beginPath();
   ctx.moveTo(pad.l, mapY(cfg.soil_critical));
@@ -69,7 +102,7 @@ export function renderTelemetryCanvas(cfg, hoverIdx = -1) {
   ctx.setLineDash([]);
 
   if (items.length < 2) {
-    ctx.fillStyle = "#52635a";
+    ctx.fillStyle = palette.axisTxt;
     ctx.font = "500 12px system-ui, sans-serif";
     ctx.fillText("Recopilando historial de telemetría...", pad.l + 16, pad.t + plotH / 2);
     return;
@@ -82,29 +115,29 @@ export function renderTelemetryCanvas(cfg, hoverIdx = -1) {
     const x = mapX(i);
     if (i % stepLabel === 0 || i === items.length - 1) {
       const hhmm = (p.timestamp || "").slice(11, 16);
-      ctx.fillStyle = "#52635a";
+      ctx.fillStyle = palette.axisTxt;
       ctx.font = "500 10.5px system-ui, sans-serif";
       ctx.fillText(hhmm, Math.min(w - 36, Math.max(pad.l - 8, x - 14)), h - 8);
     }
     if (p.valve_open === 1) {
-      ctx.strokeStyle = "rgba(2, 132, 199, 0.28)";
+      ctx.strokeStyle = palette.irrLine;
       ctx.lineWidth = 2;
       ctx.beginPath();
       ctx.moveTo(x, pad.t);
       ctx.lineTo(x, pad.t + plotH);
       ctx.stroke();
 
-      ctx.fillStyle = "#0284c7";
+      ctx.fillStyle = palette.irrDot;
       ctx.beginPath();
-      ctx.arc(x, pad.t + 6, 3.5, 0, Math.PI * 2);
+      ctx.arc(x, pad.t + 6, 3.8, 0, Math.PI * 2);
       ctx.fill();
     }
   });
 
-  // Relleno suave bajo humedad real
+  // Relleno degradado bajo humedad real
   const grad = ctx.createLinearGradient(0, pad.t, 0, pad.t + plotH);
-  grad.addColorStop(0, "rgba(29, 53, 87, 0.16)");
-  grad.addColorStop(1, "rgba(29, 53, 87, 0.01)");
+  grad.addColorStop(0, palette.areaTop);
+  grad.addColorStop(1, palette.areaBot);
   ctx.fillStyle = grad;
   ctx.beginPath();
   let firstX = null;
@@ -129,8 +162,8 @@ export function renderTelemetryCanvas(cfg, hoverIdx = -1) {
   }
 
   // Linea humedad real
-  ctx.strokeStyle = "#1d3557";
-  ctx.lineWidth = 2.4;
+  ctx.strokeStyle = palette.realStroke;
+  ctx.lineWidth = 2.6;
   ctx.lineJoin = "round";
   ctx.beginPath();
   let started = false;
@@ -151,8 +184,8 @@ export function renderTelemetryCanvas(cfg, hoverIdx = -1) {
   ctx.stroke();
 
   // Linea pronostico TinyML (+60m)
-  ctx.strokeStyle = "#e63946";
-  ctx.lineWidth = 2;
+  ctx.strokeStyle = palette.predStroke;
+  ctx.lineWidth = 2.1;
   ctx.setLineDash([5, 3]);
   ctx.beginPath();
   items.forEach((p, i) => {
@@ -168,7 +201,7 @@ export function renderTelemetryCanvas(cfg, hoverIdx = -1) {
   if (hoverIdx >= 0 && hoverIdx < items.length) {
     const p = items[hoverIdx];
     const x = mapX(hoverIdx);
-    ctx.strokeStyle = "rgba(24, 36, 30, 0.35)";
+    ctx.strokeStyle = palette.crosshair;
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(x, pad.t);
@@ -176,12 +209,12 @@ export function renderTelemetryCanvas(cfg, hoverIdx = -1) {
     ctx.stroke();
 
     if (p.soil_moisture_pct !== null) {
-      ctx.fillStyle = "#1d3557";
+      ctx.fillStyle = palette.realStroke;
       ctx.beginPath();
       ctx.arc(x, mapY(p.soil_moisture_pct), 4.5, 0, Math.PI * 2);
       ctx.fill();
     }
-    ctx.fillStyle = "#e63946";
+    ctx.fillStyle = palette.predStroke;
     ctx.beginPath();
     ctx.arc(x, mapY(p.predicted_soil_60m), 4.5, 0, Math.PI * 2);
     ctx.fill();
@@ -191,7 +224,8 @@ export function renderTelemetryCanvas(cfg, hoverIdx = -1) {
 export function renderSavingsChart(waterComp) {
   const canvas = document.getElementById("chart-savings");
   if (!canvas || !waterComp) return;
-  const { ctx, w, h } = setupHiDPICanvas(canvas, 220);
+  const dark = isDarkMode();
+  const { ctx, w, h } = setupHiDPICanvas(canvas, 225);
   ctx.clearRect(0, 0, w, h);
 
   const labels = ["Temporizador Fijo", "Sensor Reactivo", "TinyML Predictivo"];
@@ -200,7 +234,7 @@ export function renderSavingsChart(waterComp) {
     waterComp.reactivo_umbral.total_liters_m2,
     waterComp.predictivo_tinyml.total_liters_m2,
   ];
-  const colors = ["#bc4749", "#e09f3e", "#2d6a4f"];
+  const colors = dark ? ["#ef4444", "#f59e0b", "#10b981"] : ["#bc4749", "#e09f3e", "#059669"];
   const maxVal = Math.max(...vals) * 1.22;
 
   const colW = w / 3;
@@ -220,12 +254,12 @@ export function renderSavingsChart(waterComp) {
     else ctx.rect(x, y, barW, barH);
     ctx.fill();
 
-    ctx.fillStyle = "#18241e";
+    ctx.fillStyle = dark ? "#ecfdf5" : "#102019";
     ctx.font = "700 12px system-ui, sans-serif";
     ctx.textAlign = "center";
     ctx.fillText(`${v.toFixed(0)} L/m²`, centerX, y - 8);
 
-    ctx.fillStyle = "#475950";
+    ctx.fillStyle = dark ? "#88a898" : "#566d61";
     ctx.font = "600 11px system-ui, sans-serif";
     ctx.fillText(labels[i], centerX, h - 13);
   });

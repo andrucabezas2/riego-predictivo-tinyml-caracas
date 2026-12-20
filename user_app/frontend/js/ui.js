@@ -17,7 +17,14 @@ export function showToast(message, type = "ok") {
   const container = document.getElementById("toast-container");
   if (!container) return;
 
+  // Evitar apilar toasts identicos repetidos (ej. varios clics rapidos en +15 min)
+  const lastToast = container.lastElementChild;
+  if (lastToast && lastToast.dataset.msg === message) {
+    return;
+  }
+
   const toast = document.createElement("div");
+  toast.dataset.msg = message;
   const variant = type === "danger" ? "toast-danger" : type === "warn" ? "toast-warn" : "toast-ok";
   const icon = type === "danger" ? "⚠️" : type === "warn" ? "ℹ️" : "✅";
   toast.className = `toast ${variant}`;
