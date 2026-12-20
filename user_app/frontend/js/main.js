@@ -350,8 +350,9 @@ export async function refreshStatus() {
     updateLitersPreview();
     if (state.config) updateHealthSummary(s);
 
-    if (state.config) {
-      document.getElementById("hdr-crop").textContent = state.config.crop_name;
+    const cropHdr = document.getElementById("hdr-crop");
+    if (state.config && cropHdr) {
+      cropHdr.textContent = state.config.crop_name;
     }
     const clockStr = (s.timestamp || "").slice(11, 16) || "--:--";
     document.getElementById("hdr-clock").textContent = clockStr;
