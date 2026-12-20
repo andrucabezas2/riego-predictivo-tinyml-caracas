@@ -213,7 +213,10 @@ flowchart LR
 
 ### Flujo de 3 clics para el Agrónomo
 1. **Descargar datos reales:** En la pestaña **🧠 Modelo IA**, pulsa **`⬇️ Descargar Datos de Sensores (CSV)`** (`GET /api/telemetry/export.csv`).
-2. **Reentrenar en PC con validación automática:** Sube el CSV (`≥ 240` lecturas de 15 min) y pulsa **`🧠 Iniciar Reentrenamiento TinyML INT8`**. [retrain_pipeline.py](ml_pipeline/retrain_pipeline.py) limpia los datos, compara `TinyML_MLP` vs. `TinyML_Conv1D`, cuantiza el ganador a INT8, verifica las compuertas de calidad y respalda el modelo previo en `data/processed/backup/`.
+2. **Reentrenar en PC con validación Campeón vs. Retador:** Sube el CSV (`≥ 240` lecturas de 15 min para pruebas en vivo; `≥ 672` lecturas = 7 días recomendado en producción) y pulsa **`🧠 Iniciar Reentrenamiento INT8`**. [retrain_pipeline.py](ml_pipeline/retrain_pipeline.py) evalúa `TinyML_MLP` vs. `TinyML_Conv1D`, cuantiza a INT8 y aplica **3 salvaguardas MLOps de invernadero** antes de reemplazar al modelo activo (además de guardar respaldo automático con botón **`↩️ Restaurar Anterior`**):
+   - **Mínimo configurable + margen estadístico:** `MIN_NEW_ROWS_DEMO = 240` no bloquea demostraciones cortas en vivo, pero exige un margen positivo (`+0.012`) cuando el lote nuevo tiene `< 672` lecturas y garantiza `≥ 100` ventanas de examen final.
+   - **F1-Macro + Regla de Veto por Recall de Riego Profundo (Clase 2):** Prioriza `F1-Macro` sobre `Accuracy` frente a clases desbalanceadas y **rechaza automáticamente** cualquier Retador cuyo Recall en *Riego Profundo* caiga más de **2 %** respecto al Campeón, evitando falsos negativos que dejen secar el cultivo.
+   - **Replay Buffer Climático sin fuga de datos:** Separa primero cronológicamente `train / val / test` (con brecha temporal de 2 h) tanto en los datos nuevos como en el banco histórico multi-clima (excluyendo timestamps solapados) y luego une cada partición por separado (`train_new + train_hist`, `val_new + val_hist`, `test_new + test_hist`), evitando el olvido catastrófico estacional con cero *data leakage*.
 3. **Actualizar el ESP32 sin cables:** Conectado al Wi-Fi `Invernadero_Caracas_TinyML`, pulsa **`📡 Enviar al ESP32`** (`192.168.4.1`). El ESP32 guarda `/model.tflite` y `/scaler.json` en LittleFS y los activa en caliente (manteniendo `model_data.h` como respaldo seguro de fábrica).
 
 <div align="center">

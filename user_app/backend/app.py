@@ -349,6 +349,8 @@ def get_retrain_status():
 
 @app.post("/api/model/retrain")
 def start_retrain(req: RetrainRequest, user: dict = Depends(require_admin)):
+    from ml_pipeline.retrain_pipeline import MIN_NEW_ROWS_DEMO, RECOMMENDED_PROD_ROWS
+
     with _retrain_lock:
         if RETRAIN_STATE["running"]:
             raise HTTPException(status_code=409, detail="Ya hay un reentrenamiento en curso.")
@@ -360,12 +362,13 @@ def start_retrain(req: RetrainRequest, user: dict = Depends(require_admin)):
             df_raw = pd.read_csv(io.StringIO(req.csv_content))
         elif req.source == "local_db":
             rows = bridge.get_telemetry_history(limit=20000)
-            if len(rows) < 240:
+            if len(rows) < MIN_NEW_ROWS_DEMO:
                 raise HTTPException(
                     status_code=422,
                     detail=(
                         f"El historial local actual tiene {len(rows)} lecturas. "
-                        "Se requieren al menos 240 lecturas (~2.5 días) o subir un CSV del ESP32."
+                        f"Se requieren al menos {MIN_NEW_ROWS_DEMO} lecturas (~{MIN_NEW_ROWS_DEMO / 96.0:.1f} días; "
+                        f"ideal {RECOMMENDED_PROD_ROWS} = 7 días) o subir un CSV del ESP32."
                     ),
                 )
             df_raw = pd.DataFrame(rows)

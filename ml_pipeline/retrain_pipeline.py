@@ -1,18 +1,25 @@
 """
 retrain_pipeline.py
 ===================
-Orquestador seguro de reentrenamiento offline en PC para el usuario final
-(Agronomo / Administrador). Permite reentrenar el modelo TinyML INT8 (comparando
-automaticamente `TinyML_MLP` y `TinyML_Conv1D` para elegir el optimo) a partir
-de un CSV real descargado del ESP32 o del historial local:
+Orquestador MLOps seguro de reentrenamiento offline en PC para el usuario final
+(Agronomo / Administrador), blindado para operacion real en invernadero:
 
-  1. Valida formato y cantidad minima de registros (>= 240 lecturas de 15 min).
-  2. Aplica limpieza causal identica al ESP32 (`CausalSensorFilter`).
-  3. Genera automaticamente objetivos (+60 min y clases 0/1/2 segun cultivo).
-  4. Entrena `TinyML_MLP` y `TinyML_Conv1D`, selecciona el mejor y cuantiza a INT8.
-  5. Ejecuta compuertas de calidad (< 40 KB, caida INT8 < 2.5 %, RMSE acotado).
-  6. Crea respaldo automatico en `data/processed/backup/` antes de activar el
-     nuevo modelo `.tflite`, `scaler_params.json` y headers C++ del ESP32.
+  1. Tamano flexible sin bloquear demos + margen estadistico adaptativo:
+     - `MIN_NEW_ROWS_DEMO = 240` (~2.5 dias) permite demostraciones en vivo.
+     - `RECOMMENDED_PROD_ROWS = 672` (7 dias) define el umbral de produccion;
+       debajo de este umbral exige margen positivo (`MARGIN_SMALL_SAMPLE`) para
+       evitar reemplazos por azar.
+  2. Metrica anti-desbalance + Regla de Veto por Recall de Clase 2 (Riego Profundo):
+     - Campeon y Retador compiten priorizando `F1-Macro` sobre `Accuracy` + `RMSE`.
+     - Veto estricto (`MAX_CLS2_RECALL_DROP = 0.02`): si el Retador cae mas de 2 %
+       en el Recall de Clase 2 respecto al Campeon, se rechaza automaticamente
+       para evitar falsos negativos (dejar secar el cultivo).
+  3. Replay Buffer Climatico sin Fuga de Datos (Anti-Olvido Catastrofico):
+     - Separa primero cronologicamente `train / val / test` en los datos nuevos y
+       en el banco historico multi-clima (con brecha temporal `SPLIT_GAP_STEPS`),
+       y luego une `train_new + train_hist`, `val_new + val_hist` y
+       `test_new + test_hist`, garantizando cero fuga entre entrenamiento y prueba
+       y al menos `MIN_TEST_SAMPLES_REQUIRED` (>= 100) ventanas en el examen final.
 """
 
 from __future__ import annotations
@@ -31,7 +38,14 @@ from typing import Any, Callable
 
 import numpy as np
 import pandas as pd
-from sklearn.metrics import accuracy_score, f1_score, mean_absolute_error, mean_squared_error, r2_score
+from sklearn.metrics import (
+    accuracy_score,
+    f1_score,
+    mean_absolute_error,
+    mean_squared_error,
+    r2_score,
+    recall_score,
+)
 
 os.environ["TF_CPP_MIN_LOG_LEVEL"] = "2"
 import tensorflow as tf
@@ -45,7 +59,20 @@ PROC_DIR = PROJECT_ROOT / "data" / "processed"
 RAW_DIR = PROJECT_ROOT / "data" / "raw"
 FW_INC_DIR = PROJECT_ROOT / "firmware_esp32" / "include"
 
-MIN_ROWS_FOR_RETRAIN = 240  # ~2.5 dias de lecturas cada 15 minutos
+# --- Constantes Configurables de MLOps y Seguridad Agronomica ---
+MIN_NEW_ROWS_DEMO = int(os.getenv("TINYML_MIN_ROWS_DEMO", "240"))       # ~2.5 dias (no bloquea demos en vivo)
+MIN_ROWS_FOR_RETRAIN = MIN_NEW_ROWS_DEMO                                # Alias de compatibilidad
+RECOMMENDED_PROD_ROWS = int(os.getenv("TINYML_PROD_ROWS", "672"))       # 7 dias completos (15 min)
+MIN_TEST_SAMPLES_REQUIRED = int(os.getenv("TINYML_MIN_TEST", "100"))    # Minimo de ventanas en X_test final
+MAX_CLS2_RECALL_DROP = float(os.getenv("TINYML_MAX_CLS2_DROP", "0.02")) # Veto si Recall Clase 2 cae > 2 %
+MARGIN_SMALL_SAMPLE = 0.012                                             # +1.2 % ventaja exigida si datos < 7 dias
+MARGIN_PROD_SAMPLE = -0.002                                             # Tolerancia de empate cuando datos >= 7 dias
+SPLIT_GAP_STEPS = 8                                                     # Brecha temporal anti-fuga (2 horas)
+
+REPLAY_TRAIN_CAP = 840
+REPLAY_VAL_CAP = 180
+REPLAY_TEST_CAP = 180
+
 WINDOW_SIZE = 4
 FEATURE_COLS = [
     "soil_moisture_pct",
@@ -66,17 +93,48 @@ def _load_module(name: str, file_path: Path):
     return mod
 
 
-def _prepare_dataframe(df_raw: pd.DataFrame, crop_config: dict[str, Any]) -> pd.DataFrame:
+def compute_composite_score(metrics: dict[str, Any]) -> float:
+    """
+    Puntaje compuesto anti-desbalance: prioriza F1-Macro (1.0) sobre Accuracy (0.5)
+    y penaliza el error fisico de humedad RMSE (-0.03).
+    """
+    return round(
+        1.0 * float(metrics["f1_macro"])
+        + 0.5 * float(metrics["accuracy"])
+        - 0.03 * float(metrics["rmse_pct"]),
+        5,
+    )
+
+
+def evaluate_cls2_recall_veto(
+    challenger_metrics: dict[str, Any],
+    champion_metrics: dict[str, Any] | None,
+    max_drop: float = MAX_CLS2_RECALL_DROP,
+) -> tuple[bool, float]:
+    """
+    Regla de veto estricta para Clase 2 (Riego profundo):
+    Retorna (pasa_veto, caida_recall_cls2). Si hay muestras de Clase 2 en test y
+    el Retador reduce el Recall en mas de `max_drop` (2 %), veta el reemplazo.
+    """
+    if champion_metrics is None or int(challenger_metrics.get("support_cls2", 0)) == 0:
+        return True, 0.0
+    champ_rec2 = float(champion_metrics.get("recall_cls2", 1.0))
+    chall_rec2 = float(challenger_metrics.get("recall_cls2", 1.0))
+    drop = round(champ_rec2 - chall_rec2, 4)
+    return (drop <= max_drop + 1e-6), drop
+
+
+def _prepare_dataframe(df_raw: pd.DataFrame, crop_config: dict[str, Any], check_min_rows: bool = True) -> pd.DataFrame:
     required = {"timestamp", "soil_moisture_pct", "air_temp_c", "air_humidity_pct"}
     missing = required - set(df_raw.columns)
     if missing:
         raise ValueError(
             f"El CSV no contiene las columnas obligatorias: {', '.join(sorted(missing))}."
         )
-    if len(df_raw) < MIN_ROWS_FOR_RETRAIN:
+    if check_min_rows and len(df_raw) < MIN_NEW_ROWS_DEMO:
         raise ValueError(
             f"Datos insuficientes ({len(df_raw)} registros). Se requieren al menos "
-            f"{MIN_ROWS_FOR_RETRAIN} lecturas cada 15 min (~2.5 días) para reentrenar con seguridad."
+            f"{MIN_NEW_ROWS_DEMO} lecturas cada 15 min (~2.5 días; recomendado {RECOMMENDED_PROD_ROWS} = 7 días)."
         )
 
     df = df_raw.copy()
@@ -86,7 +144,6 @@ def _prepare_dataframe(df_raw: pd.DataFrame, crop_config: dict[str, Any]) -> pd.
     mod_eda = _load_module("eda_preprocess", PROJECT_ROOT / "ml_pipeline" / "02_eda_preprocess.py")
     df_clean = mod_eda.clean_sensor_series(df)
 
-    # Si el CSV viene de campo real (sin etiquetas previas), construir objetivos a +60 min
     opt_min = float(crop_config.get("soil_opt_min", 55.0))
     crit = float(crop_config.get("soil_critical", 42.0))
 
@@ -106,6 +163,128 @@ def _prepare_dataframe(df_raw: pd.DataFrame, crop_config: dict[str, Any]) -> pd.
     df_clean = df_clean.dropna(subset=["target_soil_60m", "irrigation_class"]).reset_index(drop=True)
     df_clean["irrigation_class"] = df_clean["irrigation_class"].astype(int)
     return df_clean
+
+
+def split_windows_chronologically_no_leak(
+    X: np.ndarray,
+    y_reg: np.ndarray,
+    y_cls: np.ndarray,
+    gap: int = SPLIT_GAP_STEPS,
+) -> dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """
+    Separa cronologicamente 70 % train / 15 % val / 15 % test insertando una brecha
+    (`gap` pasos >= ventana + horizonte +60m) entre particiones para garantizar
+    CERO solapamiento temporal o fuga de etiquetas entre train, val y test.
+    """
+    n = len(X)
+    eff_gap = gap if n >= 180 else max(4, gap // 2)
+    i_train_end = max(1, int(n * 0.70) - eff_gap)
+    i_val_start = min(n - 2, i_train_end + eff_gap)
+    i_val_end = max(i_val_start + 1, int(n * 0.85) - eff_gap)
+    i_test_start = min(n - 1, i_val_end + eff_gap)
+
+    return {
+        "train": (X[:i_train_end], y_reg[:i_train_end], y_cls[:i_train_end]),
+        "val": (X[i_val_start:i_val_end], y_reg[i_val_start:i_val_end], y_cls[i_val_start:i_val_end]),
+        "test": (X[i_test_start:], y_reg[i_test_start:], y_cls[i_test_start:]),
+    }
+
+
+def _stratified_subsample(
+    X: np.ndarray, y_reg: np.ndarray, y_cls: np.ndarray, cap: int, seed: int = 42
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Muestreo estratificado por clase (preserva dias secos Clase 2, templados y humedos)."""
+    if len(X) <= cap:
+        return X, y_reg, y_cls
+
+    rng = np.random.default_rng(seed)
+    chosen: list[int] = []
+    classes = [0, 1, 2]
+    per_cls_quota = cap // len(classes)
+
+    for c in classes:
+        idx_c = np.where(y_cls == c)[0]
+        if len(idx_c) == 0:
+            continue
+        take = min(len(idx_c), per_cls_quota)
+        chosen.extend(rng.choice(idx_c, size=take, replace=False).tolist())
+
+    remaining = cap - len(chosen)
+    if remaining > 0:
+        pool = np.setdiff1d(np.arange(len(X)), np.array(chosen, dtype=int), assume_unique=True)
+        if len(pool) > 0:
+            extra = rng.choice(pool, size=min(remaining, len(pool)), replace=False).tolist()
+            chosen.extend(extra)
+
+    chosen_sorted = np.array(sorted(chosen), dtype=int)
+    return X[chosen_sorted], y_reg[chosen_sorted], y_cls[chosen_sorted]
+
+
+def build_LeakFree_replay_splits(
+    df_clean_new: pd.DataFrame,
+    crop_config: dict[str, Any],
+    use_replay_buffer: bool = True,
+) -> tuple[dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]], dict[str, Any]]:
+    """
+    Construye particiones train/val/test combinando datos nuevos con el Replay Buffer
+    historico multi-clima SIN FUGA DE DATOS:
+      - `train_new` solo se une con `train_hist` (primer 70 % historico).
+      - `val_new`   solo se une con `val_hist`   (70–85 % historico, tras gap).
+      - `test_new`  solo se une con `test_hist`  (85–100 % historico, tras gap).
+    """
+    mod_eda = _load_module("eda_preprocess", PROJECT_ROOT / "ml_pipeline" / "02_eda_preprocess.py")
+    X_new, yr_new, yc_new = mod_eda.build_sliding_windows(df_clean_new, WINDOW_SIZE)
+    new_splits = split_windows_chronologically_no_leak(X_new, yr_new, yc_new)
+
+    meta = {
+        "replay_buffer_used": False,
+        "new_windows": {k: int(len(v[0])) for k, v in new_splits.items()},
+        "hist_windows": {"train": 0, "val": 0, "test": 0},
+    }
+
+    # Si ya se esta reentrenando sobre el dataset base completo (>= 7500 filas), no duplicar
+    hist_clean_path = PROC_DIR / "caracas_cilantro_clean.csv"
+    hist_raw_path = RAW_DIR / "caracas_cilantro_raw.csv"
+    is_full_baseline = len(df_clean_new) >= 7500
+
+    if not use_replay_buffer or is_full_baseline or (not hist_clean_path.exists() and not hist_raw_path.exists()):
+        return new_splits, meta
+
+    if hist_clean_path.exists():
+        df_hist = _prepare_dataframe(pd.read_csv(hist_clean_path), crop_config, check_min_rows=False)
+    else:
+        df_hist = _prepare_dataframe(pd.read_csv(hist_raw_path), crop_config, check_min_rows=False)
+
+    # Evitar fuga si `df_clean_new` fue cortado directamente del inicio/final de `df_hist`:
+    # excluir cualquier timestamp presente en `df_clean_new` (+ margen de 2 horas)
+    new_ts = pd.to_datetime(df_clean_new["timestamp"])
+    hist_ts = pd.to_datetime(df_hist["timestamp"])
+    margin_td = pd.Timedelta(hours=2)
+    overlap_mask = (hist_ts >= (new_ts.min() - margin_td)) & (hist_ts <= (new_ts.max() + margin_td))
+    df_hist_disjoint = df_hist.loc[~overlap_mask].reset_index(drop=True)
+
+    if len(df_hist_disjoint) < 300:
+        return new_splits, meta
+
+    X_h, yr_h, yc_h = mod_eda.build_sliding_windows(df_hist_disjoint, WINDOW_SIZE)
+    hist_splits = split_windows_chronologically_no_leak(X_h, yr_h, yc_h)
+
+    tr_h = _stratified_subsample(*hist_splits["train"], cap=REPLAY_TRAIN_CAP, seed=42)
+    va_h = _stratified_subsample(*hist_splits["val"], cap=REPLAY_VAL_CAP, seed=43)
+    te_h = _stratified_subsample(*hist_splits["test"], cap=max(REPLAY_TEST_CAP, MIN_TEST_SAMPLES_REQUIRED), seed=44)
+
+    combined: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    for key, h_part in (("train", tr_h), ("val", va_h), ("test", te_h)):
+        n_part = new_splits[key]
+        combined[key] = (
+            np.concatenate([h_part[0], n_part[0]], axis=0),
+            np.concatenate([h_part[1], n_part[1]], axis=0),
+            np.concatenate([h_part[2], n_part[2]], axis=0),
+        )
+        meta["hist_windows"][key] = int(len(h_part[0]))
+
+    meta["replay_buffer_used"] = True
+    return combined, meta
 
 
 def _eval_tflite_model(
@@ -153,6 +332,11 @@ def _eval_tflite_model(
         preds_cls[i] = int(np.argmax(c_probs))
 
     elapsed_ms = ((time.perf_counter() - t0) * 1000.0) / max(1, len(X_test))
+    per_cls_recall = recall_score(
+        y_cls_test, preds_cls, labels=[0, 1, 2], average=None, zero_division=1
+    )
+    support_cls2 = int(np.sum(y_cls_test == 2))
+
     return {
         "size_bytes": len(tflite_bytes),
         "size_kb": round(len(tflite_bytes) / 1024.0, 2),
@@ -161,6 +345,10 @@ def _eval_tflite_model(
         "r2": round(float(r2_score(y_reg_test, preds_reg)), 4),
         "accuracy": round(float(accuracy_score(y_cls_test, preds_cls)), 4),
         "f1_macro": round(float(f1_score(y_cls_test, preds_cls, average="macro", zero_division=0)), 4),
+        "recall_cls1": round(float(per_cls_recall[1]), 4),
+        "recall_cls2": round(float(per_cls_recall[2]), 4),
+        "support_cls2": support_cls2,
+        "test_samples": int(len(X_test)),
         "host_latency_ms": round(elapsed_ms, 4),
     }
 
@@ -190,9 +378,10 @@ def retrain_from_dataframe(
     crop_config: dict[str, Any] | None = None,
     epochs: int = 30,
     force_replace: bool = False,
+    use_replay_buffer: bool = True,
     progress_cb: Callable[[int, str], None] | None = None,
 ) -> dict[str, Any]:
-    """Ejecuta el reentrenamiento seguro completo y retorna el reporte antes/despues."""
+    """Ejecuta el reentrenamiento seguro completo y retorna el reporte Campeon vs. Retador."""
     def notify(pct: int, msg: str) -> None:
         if progress_cb:
             progress_cb(pct, msg)
@@ -200,28 +389,20 @@ def retrain_from_dataframe(
     crop_cfg = crop_config or {"soil_opt_min": 55.0, "soil_opt_max": 75.0, "soil_critical": 42.0}
     notify(10, "Validando formato y aplicando limpieza causal de sensores...")
 
-    df_clean = _prepare_dataframe(df_raw, crop_cfg)
+    df_clean_new = _prepare_dataframe(df_raw, crop_cfg, check_min_rows=True)
     mod_eda = _load_module("eda_preprocess", PROJECT_ROOT / "ml_pipeline" / "02_eda_preprocess.py")
     mod_train = _load_module("train_model", PROJECT_ROOT / "ml_pipeline" / "03_train_model.py")
 
-    notify(25, "Construyendo ventanas temporales (4x7) y escalado Z-Score...")
-    X, y_reg, y_cls = mod_eda.build_sliding_windows(df_clean, WINDOW_SIZE)
-    n_total = len(X)
-    n_train = int(n_total * 0.70)
-    n_val = int(n_total * 0.15)
-
-    X_train_raw, y_reg_train, y_cls_train = X[:n_train], y_reg[:n_train], y_cls[:n_train]
-    X_val_raw, y_reg_val, y_cls_val = (
-        X[n_train : n_train + n_val],
-        y_reg[n_train : n_train + n_val],
-        y_cls[n_train : n_train + n_val],
+    notify(25, "Separando train/val/test sin fuga y combinando Replay Buffer climático...")
+    splits, replay_meta = build_LeakFree_replay_splits(
+        df_clean_new, crop_cfg, use_replay_buffer=use_replay_buffer
     )
-    X_test_raw, y_reg_test, y_cls_test = (
-        X[n_train + n_val :],
-        y_reg[n_train + n_val :],
-        y_cls[n_train + n_val :],
-    )
+    X_train_raw, y_reg_train, y_cls_train = splits["train"]
+    X_val_raw, y_reg_val, y_cls_val = splits["val"]
+    X_test_raw, y_reg_test, y_cls_test = splits["test"]
+    n_total = len(X_train_raw) + len(X_val_raw) + len(X_test_raw)
 
+    # Escalado Z-Score ajustado EXCLUSIVAMENTE sobre entrenamiento
     flat_train = X_train_raw.reshape(-1, len(FEATURE_COLS))
     mean = flat_train.mean(axis=0).astype(np.float32)
     std = np.where(flat_train.std(axis=0) < 1e-6, 1.0, flat_train.std(axis=0)).astype(np.float32)
@@ -233,7 +414,7 @@ def retrain_from_dataframe(
     y_reg_mean = float(y_reg_train.mean())
     y_reg_std = float(max(1e-3, y_reg_train.std()))
 
-    notify(40, f"Entrenando y comparando TinyML_MLP vs TinyML_Conv1D ({n_total} ventanas)...")
+    notify(42, f"Entrenando y comparando TinyML_MLP vs TinyML_Conv1D ({n_total} ventanas)...")
     tf.keras.utils.set_random_seed(42)
     input_shape = (WINDOW_SIZE, len(FEATURE_COLS))
     candidates = [
@@ -268,19 +449,21 @@ def retrain_from_dataframe(
             callbacks=callbacks,
             verbose=0,
         )
-        p_reg_n, p_cls_probs = cand_model.predict(X_test, verbose=0)
+        p_reg_n, p_cls_probs = cand_model.predict(X_val, verbose=0)
         p_reg = (p_reg_n.reshape(-1) * y_reg_std) + y_reg_mean
         p_cls = np.argmax(p_cls_probs, axis=1)
-        c_rmse = float(np.sqrt(mean_squared_error(y_reg_test, p_reg)))
-        c_acc = float(accuracy_score(y_cls_test, p_cls))
-        c_f1 = float(f1_score(y_cls_test, p_cls, average="macro", zero_division=0))
-        score = c_acc + 0.5 * c_f1 - 0.03 * c_rmse
+        val_m = {
+            "rmse_pct": float(np.sqrt(mean_squared_error(y_reg_val, p_reg))),
+            "accuracy": float(accuracy_score(y_cls_val, p_cls)),
+            "f1_macro": float(f1_score(y_cls_val, p_cls, average="macro", zero_division=0)),
+        }
+        score = compute_composite_score(val_m)
         if score > best_score:
             best_score = score
             selected_name = cand_name
             model = cand_model
 
-    notify(72, "Cuantizando modelo a TensorFlow Lite Micro INT8...")
+    notify(74, f"Cuantizando {selected_name} a TensorFlow Lite Micro INT8...")
     conv_fp32 = tf.lite.TFLiteConverter.from_keras_model(model)
     fp32_bytes = conv_fp32.convert()
 
@@ -297,17 +480,14 @@ def retrain_from_dataframe(
     conv_int8.inference_output_type = tf.int8
     int8_bytes = conv_int8.convert()
 
-    notify(85, "Evaluando Campeón actual vs. Retador nuevo sobre los mismos datos...")
+    notify(86, "Evaluando Campeón vs. Retador (F1-Macro, Veto Recall Clase 2 y Replay Test)...")
     fp32_metrics = _eval_tflite_model(fp32_bytes, X_test, y_reg_test, y_cls_test, y_reg_mean, y_reg_std)
     int8_metrics = _eval_tflite_model(int8_bytes, X_test, y_reg_test, y_cls_test, y_reg_mean, y_reg_std)
     int8_metrics["tensor_arena_kb"] = 12.0
     int8_metrics["est_esp32_latency_ms"] = round(max(1.3, int8_metrics["host_latency_ms"] * 18.0), 2)
 
     acc_drop_pct = round((fp32_metrics["accuracy"] - int8_metrics["accuracy"]) * 100.0, 3)
-    challenger_score = round(
-        int8_metrics["accuracy"] + 0.5 * int8_metrics["f1_macro"] - 0.03 * int8_metrics["rmse_pct"],
-        5,
-    )
+    challenger_score = compute_composite_score(int8_metrics)
 
     prev_report_path = PROC_DIR / "quantization_report.json"
     previous_int8 = None
@@ -317,7 +497,7 @@ def retrain_from_dataframe(
         except Exception:
             previous_int8 = None
 
-    # Evaluacion justa Campeon vs. Retador sobre el MISMO X_test_raw nuevo
+    # Evaluacion justa Campeon vs. Retador sobre el MISMO X_test_raw mixto (reciente + historico sin fuga)
     champion_on_new_test: dict[str, Any] | None = None
     champion_score: float | None = None
     champ_tflite_path = PROC_DIR / "tinyml_irrigation_int8.tflite"
@@ -326,7 +506,11 @@ def retrain_from_dataframe(
         try:
             old_sc = json.loads(champ_scaler_path.read_text(encoding="utf-8"))
             old_mean = np.array(old_sc["mean"], dtype=np.float32)
-            old_std = np.where(np.array(old_sc["std"], dtype=np.float32) < 1e-6, 1.0, np.array(old_sc["std"], dtype=np.float32))
+            old_std = np.where(
+                np.array(old_sc["std"], dtype=np.float32) < 1e-6,
+                1.0,
+                np.array(old_sc["std"], dtype=np.float32),
+            )
             old_y_mean = float(old_sc["y_reg_mean"])
             old_y_std = float(max(1e-3, old_sc["y_reg_std"]))
             X_test_for_champ = (X_test_raw - old_mean) / old_std
@@ -338,36 +522,55 @@ def retrain_from_dataframe(
                 old_y_mean,
                 old_y_std,
             )
-            champion_score = round(
-                champion_on_new_test["accuracy"]
-                + 0.5 * champion_on_new_test["f1_macro"]
-                - 0.03 * champion_on_new_test["rmse_pct"],
-                5,
-            )
+            champion_score = compute_composite_score(champion_on_new_test)
         except Exception:
             champion_on_new_test = None
             champion_score = None
 
+    # Compuertas MLOps
+    is_small_new_sample = len(df_clean_new) < RECOMMENDED_PROD_ROWS
+    required_margin = MARGIN_SMALL_SAMPLE if is_small_new_sample else MARGIN_PROD_SAMPLE
+
     meets_flash = int8_metrics["size_kb"] < 40.0
     meets_drop = acc_drop_pct < 2.5
     meets_rmse = int8_metrics["rmse_pct"] < 5.0
+    meets_min_test = len(X_test) >= MIN_TEST_SAMPLES_REQUIRED or force_replace
+
+    cls2_veto_ok, cls2_recall_drop = evaluate_cls2_recall_veto(
+        int8_metrics, champion_on_new_test, max_drop=MAX_CLS2_RECALL_DROP
+    )
+    if force_replace:
+        cls2_veto_ok = True
+
     beats_champion = (
         True
         if (champion_score is None or force_replace)
-        else (challenger_score >= champion_score - 0.002)
+        else (challenger_score >= (champion_score + required_margin))
     )
-    approved = meets_flash and meets_drop and meets_rmse and beats_champion
+
+    approved = (
+        meets_flash
+        and meets_drop
+        and meets_rmse
+        and meets_min_test
+        and cls2_veto_ok
+        and beats_champion
+    )
 
     result = {
         "status": "approved" if approved else "rejected",
         "model_name": selected_name,
         "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "rows_used": int(len(df_clean)),
+        "rows_used": int(len(df_clean_new)),
         "windows_total": int(n_total),
+        "test_samples_evaluated": int(len(X_test)),
+        "replay_buffer": replay_meta,
+        "required_score_margin": required_margin,
         "previous_int8": previous_int8,
         "champion_on_new_test": champion_on_new_test,
         "champion_score": champion_score,
         "challenger_score": challenger_score,
+        "cls2_recall_drop": cls2_recall_drop,
         "new_fp32": fp32_metrics,
         "new_int8": int8_metrics,
         "accuracy_drop_pct": acc_drop_pct,
@@ -375,6 +578,8 @@ def retrain_from_dataframe(
             "flash_lt_40kb": meets_flash,
             "accuracy_drop_lt_2_5pct": meets_drop,
             "rmse_lt_5pct": meets_rmse,
+            "min_test_samples_ok": meets_min_test,
+            "cls2_deep_recall_veto_ok": cls2_veto_ok,
             "beats_or_ties_champion": beats_champion,
         },
         "deployed_locally": False,
@@ -382,13 +587,28 @@ def retrain_from_dataframe(
     }
 
     if not approved:
-        if not beats_champion and champion_on_new_test is not None:
+        if not cls2_veto_ok and champion_on_new_test is not None:
             result["message"] = (
-                f"Modelo rechazado (Campeón vs. Retador): el nuevo modelo "
-                f"(Acc {int8_metrics['accuracy']*100:.2f} %, RMSE {int8_metrics['rmse_pct']:.2f} %) "
-                f"rindió peor que el modelo actual "
-                f"(Acc {champion_on_new_test['accuracy']*100:.2f} %, RMSE {champion_on_new_test['rmse_pct']:.2f} %) "
-                "sobre los mismos datos. Se conservó el modelo actual."
+                f"Veto de Seguridad Agronómica (Recall Clase 2 - Riego Profundo): el nuevo modelo "
+                f"bajó la detección de riego profundo a {int8_metrics['recall_cls2']*100:.1f} % "
+                f"(vs. {champion_on_new_test['recall_cls2']*100:.1f} % del Campeón, caída > {MAX_CLS2_RECALL_DROP*100:.0f} %). "
+                "Se conservó el modelo actual para evitar riesgo de estrés hídrico."
+            )
+        elif not beats_champion and champion_on_new_test is not None:
+            margin_note = (
+                f" (exigiendo margen +{required_margin:.3f} por muestra nueva < {RECOMMENDED_PROD_ROWS} filas)"
+                if is_small_new_sample
+                else ""
+            )
+            result["message"] = (
+                f"Modelo rechazado (Campeón vs. Retador{margin_note}): Retador "
+                f"(F1 {int8_metrics['f1_macro']:.3f}, RMSE {int8_metrics['rmse_pct']:.2f} %) no superó al Campeón actual "
+                f"(F1 {champion_on_new_test['f1_macro']:.3f}, RMSE {champion_on_new_test['rmse_pct']:.2f} %). "
+                "Se conservó el modelo actual."
+            )
+        elif not meets_min_test:
+            result["message"] = (
+                f"Conjunto de prueba insuficiente ({len(X_test)} muestras < {MIN_TEST_SAMPLES_REQUIRED} requeridas)."
             )
         else:
             result["message"] = (
@@ -398,7 +618,7 @@ def retrain_from_dataframe(
         return result
 
     # Respaldo de seguridad antes de sobrescribir
-    notify(93, "Respaldando modelo anterior y activando nuevo modelo INT8...")
+    notify(94, "Respaldando modelo anterior y activando nuevo modelo INT8...")
     backup_dir = PROC_DIR / "backup"
     backup_dir.mkdir(parents=True, exist_ok=True)
     for fname in ("tinyml_irrigation_int8.tflite", "scaler_params.json", "quantization_report.json"):
@@ -417,7 +637,8 @@ def retrain_from_dataframe(
         "y_reg_mean": y_reg_mean,
         "y_reg_std": y_reg_std,
         "retrained_at_utc": result["timestamp_utc"],
-        "rows_used": int(len(df_clean)),
+        "rows_used": int(len(df_clean_new)),
+        "replay_buffer": replay_meta,
         "splits": {"train": int(len(X_train)), "val": int(len(X_val)), "test": int(len(X_test))},
     }
     (PROC_DIR / "scaler_params.json").write_text(json.dumps(scaler_json, indent=2), encoding="utf-8")
@@ -435,14 +656,14 @@ def retrain_from_dataframe(
     }
     prev_report_path.write_text(json.dumps(quant_report, indent=2), encoding="utf-8")
 
-    # Regenerar headers C++ del ESP32
     mod_eda.export_scaler_header(mean, std, y_reg_mean, y_reg_std, FW_INC_DIR / "scaler_params.h")
     _export_model_c_header(int8_bytes, FW_INC_DIR / "model_data.h", model_name=selected_name)
 
     result["deployed_locally"] = True
     result["message"] = (
-        f"Nuevo modelo {selected_name} INT8 ({int8_metrics['size_kb']} KB) aprobado y activado: "
-        f"Accuracy {int8_metrics['accuracy']*100:.2f} %, RMSE {int8_metrics['rmse_pct']:.2f} %."
+        f"Nuevo modelo {selected_name} INT8 ({int8_metrics['size_kb']} KB) aprobado: "
+        f"F1-Macro {int8_metrics['f1_macro']:.3f}, Recall Profundo {int8_metrics['recall_cls2']*100:.1f} %, "
+        f"RMSE {int8_metrics['rmse_pct']:.2f} % ({len(X_test)} muestras de prueba)."
     )
     notify(100, result["message"])
     return result
@@ -498,14 +719,21 @@ def retrain_from_csv_text(
     csv_text: str,
     crop_config: dict[str, Any] | None = None,
     epochs: int = 30,
+    force_replace: bool = False,
     progress_cb: Callable[[int, str], None] | None = None,
 ) -> dict[str, Any]:
     df = pd.read_csv(io.StringIO(csv_text))
-    return retrain_from_dataframe(df, crop_config=crop_config, epochs=epochs, progress_cb=progress_cb)
+    return retrain_from_dataframe(
+        df,
+        crop_config=crop_config,
+        epochs=epochs,
+        force_replace=force_replace,
+        progress_cb=progress_cb,
+    )
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Reentrenamiento seguro TinyML INT8 desde CSV.")
+    parser = argparse.ArgumentParser(description="Reentrenamiento MLOps seguro TinyML INT8 desde CSV.")
     parser.add_argument(
         "--input",
         type=Path,
@@ -513,12 +741,14 @@ def main() -> None:
         help="Ruta al archivo CSV de telemetria de sensores.",
     )
     parser.add_argument("--epochs", type=int, default=30)
+    parser.add_argument("--force", action="store_true", help="Forzar reemplazo aunque no supere al Campeon.")
     args = parser.parse_args()
 
     df = pd.read_csv(args.input)
     report = retrain_from_dataframe(
         df,
         epochs=args.epochs,
+        force_replace=args.force,
         progress_cb=lambda p, m: print(f"[{p:3d}%] {m}"),
     )
     print(json.dumps(report, indent=2, ensure_ascii=False))

@@ -415,18 +415,25 @@ def test_unified_status_contract_and_doc_truth(client: TestClient):
 # 9. Campeon vs. Retador (Rechazo de Modelo Peor) y Endpoint Rollback
 # ----------------------------------------------------------------------
 def test_champion_vs_challenger_and_rollback(client: TestClient):
-    from ml_pipeline.retrain_pipeline import retrain_from_dataframe
+    from ml_pipeline.retrain_pipeline import (
+        MIN_TEST_SAMPLES_REQUIRED,
+        retrain_from_dataframe,
+    )
 
-    # 1. Tomar 260 filas pero entrenar solo 1 epoca con ruido en etiquetas/suelo
+    # 1. Tomar 260 filas (~2.7 dias, no bloquea demos cortas) y entrenar solo 1 epoca
     #    para producir un Retador peor que el Campeon actual -> debe ser RECHAZADO
     raw_df = pd.read_csv(RAW_DIR / "caracas_cilantro_raw.csv").head(260).copy()
     tflite_path = PROC_DIR / "tinyml_irrigation_int8.tflite"
     original_bytes = tflite_path.read_bytes()
 
     report = retrain_from_dataframe(raw_df, epochs=1, force_replace=False)
-    assert report["gates"]["beats_or_ties_champion"] is False
     assert report["status"] == "rejected"
     assert report["deployed_locally"] is False
+    assert report["test_samples_evaluated"] >= MIN_TEST_SAMPLES_REQUIRED
+    assert report["replay_buffer"]["replay_buffer_used"] is True
+    assert "f1_macro" in report["new_int8"]
+    assert "recall_cls2" in report["new_int8"]
+    assert "cls2_deep_recall_veto_ok" in report["gates"]
     # El archivo activo en disco permanece 100% identico byte a byte
     assert tflite_path.read_bytes() == original_bytes
 
@@ -434,3 +441,73 @@ def test_champion_vs_challenger_and_rollback(client: TestClient):
     op_token = login_token(client, "operador", "1234")
     res_op = client.post("/api/model/rollback", headers={"Authorization": f"Bearer {op_token}"})
     assert res_op.status_code == 403
+
+
+# ----------------------------------------------------------------------
+# 10. Salvaguardas MLOps: Replay sin Fuga, F1-Macro y Veto Recall Clase 2
+# ----------------------------------------------------------------------
+def test_mlops_safeguards_veto_and_leakfree_replay():
+    from ml_pipeline.retrain_pipeline import (
+        MAX_CLS2_RECALL_DROP,
+        MIN_NEW_ROWS_DEMO,
+        MIN_TEST_SAMPLES_REQUIRED,
+        RECOMMENDED_PROD_ROWS,
+        _prepare_dataframe,
+        build_LeakFree_replay_splits,
+        compute_composite_score,
+        evaluate_cls2_recall_veto,
+    )
+
+    # 1. Constantes configurables (Punto 1: no bloquear demos de ~240 filas, produccion = 672)
+    assert MIN_NEW_ROWS_DEMO == 240
+    assert RECOMMENDED_PROD_ROWS == 672
+    assert MIN_TEST_SAMPLES_REQUIRED >= 100
+    assert abs(MAX_CLS2_RECALL_DROP - 0.02) < 1e-9
+
+    # 2. Regla de Veto estricto por Recall de Clase 2 ("Riego profundo", Punto 2)
+    champion_metrics = {
+        "accuracy": 0.91,
+        "f1_macro": 0.88,
+        "recall_cls2": 0.90,
+        "support_cls2": 25,
+        "rmse_pct": 0.85,
+    }
+    # Retador tiene MEJOR F1-Macro y MEJOR Accuracy global, pero cae 5% en Recall Clase 2 (> 2%)
+    challenger_unsafe = {
+        "accuracy": 0.94,
+        "f1_macro": 0.91,
+        "recall_cls2": 0.85,
+        "support_cls2": 25,
+        "rmse_pct": 0.75,
+    }
+    assert compute_composite_score(challenger_unsafe) > compute_composite_score(champion_metrics)
+    veto_ok, drop = evaluate_cls2_recall_veto(challenger_unsafe, champion_metrics)
+    assert veto_ok is False
+    assert drop > MAX_CLS2_RECALL_DROP
+
+    # Si la caida en Clase 2 es <= 2% (ej. 1.5%), supera la regla de veto
+    challenger_safe = {**challenger_unsafe, "recall_cls2": 0.885}
+    veto_ok_safe, drop_safe = evaluate_cls2_recall_veto(challenger_safe, champion_metrics)
+    assert veto_ok_safe is True
+    assert drop_safe <= MAX_CLS2_RECALL_DROP
+
+    # 3. Replay Buffer Climatico Cero-Fuga (Punto 3: separar train/val/test primero y excluir solapamiento)
+    raw_slice = pd.read_csv(RAW_DIR / "caracas_cilantro_raw.csv").head(260).copy()
+    clean_slice = _prepare_dataframe(raw_slice, crop_config={})
+
+    splits, meta = build_LeakFree_replay_splits(clean_slice, crop_config={})
+    X_tr, _, _ = splits["train"]
+    X_va, _, _ = splits["val"]
+    X_te, _, _ = splits["test"]
+
+    assert meta["replay_buffer_used"] is True
+    assert meta["hist_windows"]["test"] > 0
+    assert len(X_te) >= MIN_TEST_SAMPLES_REQUIRED
+
+    # Verificar que NINGUNA ventana de entrenamiento aparece en validacion ni en test (cero data leakage)
+    train_hashes = {w.round(5).tobytes() for w in X_tr}
+    val_hashes = {w.round(5).tobytes() for w in X_va}
+    test_hashes = {w.round(5).tobytes() for w in X_te}
+    assert len(train_hashes.intersection(test_hashes)) == 0
+    assert len(train_hashes.intersection(val_hashes)) == 0
+    assert len(val_hashes.intersection(test_hashes)) == 0

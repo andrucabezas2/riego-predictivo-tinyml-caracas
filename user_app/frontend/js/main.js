@@ -577,19 +577,33 @@ async function pollRetrainStatus() {
         const r = st.last_result;
         resBox.classList.remove("hidden");
         const approved = r.status === "approved";
+        const vetoFailed = r.gates && r.gates.cls2_deep_recall_veto_ok === false;
         const statusTitle = approved
           ? "✅ Retador Aprobado y Activado"
+          : vetoFailed
+          ? "🛑 Veto Agronómico: Caída en Recall de Riego Profundo (> 2 %)"
           : "🛡️ Retador Rechazado (Se conservó el Campeón actual)";
+        const replayTag =
+          r.replay_buffer && r.replay_buffer.replay_buffer_used
+            ? ` · Replay Climático activo (${Number(r.test_samples_evaluated || 0)} muestras test)`
+            : ` · ${Number(r.test_samples_evaluated || 0)} muestras test`;
+        const newF1 = r.new_int8.f1_macro !== undefined ? Number(r.new_int8.f1_macro).toFixed(3) : "--";
+        const newRec2 =
+          r.new_int8.recall_cls2 !== undefined ? `${(Number(r.new_int8.recall_cls2) * 100).toFixed(1)} %` : "--";
         const champLine = r.champion_on_new_test
-          ? `<br/>Campeón actual en estos datos: <strong>Acc ${(
-              r.champion_on_new_test.accuracy * 100
-            ).toFixed(2)} % · RMSE ${Number(r.champion_on_new_test.rmse_pct).toFixed(2)} %</strong>`
+          ? `<br/>Campeón actual en el mismo test: <strong>F1 ${Number(
+              r.champion_on_new_test.f1_macro ?? 0
+            ).toFixed(3)} · Recall Profundo ${(Number(r.champion_on_new_test.recall_cls2 ?? 0) * 100).toFixed(
+              1
+            )} % · RMSE ${Number(r.champion_on_new_test.rmse_pct).toFixed(2)} %</strong>`
           : "";
         resBox.innerHTML =
           `<strong>${escapeHtml(statusTitle)} (${escapeHtml(r.model_name || "TinyML")})</strong><br/>` +
-          `Nuevo modelo: <strong>Acc ${(r.new_int8.accuracy * 100).toFixed(2)} % · RMSE ${Number(
+          `Retador INT8: <strong>F1 ${newF1} · Recall Profundo ${newRec2} · RMSE ${Number(
             r.new_int8.rmse_pct
-          ).toFixed(2)} % · ${Number(r.new_int8.size_kb)} KB</strong> (${Number(r.rows_used)} lecturas)` +
+          ).toFixed(2)} % · ${Number(r.new_int8.size_kb)} KB</strong> (${Number(r.rows_used)} lecturas nuevas${escapeHtml(
+            replayTag
+          )})` +
           champLine;
         showToast(r.message || "Reentrenamiento completado.", approved ? "ok" : "warn");
         refreshStatus();
