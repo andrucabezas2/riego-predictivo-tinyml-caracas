@@ -38,7 +38,7 @@ python ml_pipeline/04_quantize_tflm.py
 python ml_pipeline/05_evaluate_metrics.py
 ```
 
-### Resultados verificados del modelo cuantizado INT8 Causal v2 (Capítulo VI)
+### Resultados verificados del modelo cuantizado INT8 Causal v3 (Capítulo VI)
 
 | Métrica | Modelo Float32 (`TinyML_MLP`) | Modelo Cuantizado INT8 (TFLM) | Requisito de Tesis |
 | :--- | :---: | :---: | :---: |
@@ -78,7 +78,7 @@ python ml_pipeline/05_evaluate_metrics.py
 4. **Calibración en campo del sensor capacitivo de humedad de suelo:**
    - Leer el valor `raw_soil_adc` con el sensor completamente seco al aire → guardar como `adc_dry` (por defecto `3150`).
    - Sumergir la zona activa en agua/sustrato saturado → guardar como `adc_wet` (por defecto `1280`).
-   - Guardar ambos valores desde la pestaña **Cultivo y Parámetros** de la aplicación web local (se almacenan automáticamente en la memoria no volátil NVS del ESP32).
+   - Guardar ambos valores desde la pestaña **Cultivo y Ajustes** de la aplicación web local (se almacenan automáticamente en la memoria no volátil NVS del ESP32).
 
 ---
 
@@ -97,10 +97,11 @@ Abrir en el navegador del teléfono o PC en la red local: `http://<IP-LOCAL>:800
 | **Agrónomo / Administrador** | `agronomo` | `2025` | Todos los permisos del operador + cambio de modo de operación, edición de umbrales/cama/calibración (NVS), reentrenamiento de IA en PC con actualización Wi-Fi al ESP32 y Laboratorio de Simulación. |
 
 ### Operación Diaria Recomendada
-1. **Panel Operativo:** Verifique que la insignia superior muestre `100% Local / LAN` y el estado de la máquina sea `IDLE_MONITORING`. En modo `AUTO_TINYML`, el controlador ejecuta inferencia INT8 cada 15 minutos y activa micro-pulsos preventivos sin intervención humana.
+1. **Panel Operativo (`Telemetría en Vivo`):** Verifique en la barra lateral el estado `100 % Local · Sin Internet` y en la barra superior la insignia `En espera · Todo normal` (`IDLE_MONITORING`). En modo `AUTO_TINYML`, el controlador ejecuta inferencia INT8 cada 15 minutos y activa micro-pulsos preventivos sin intervención humana.
 2. **Parada de Emergencia:** Ante cualquier fuga hidráulica o mantenimiento, presione el botón rojo **PARADA DE EMERGENCIA**. La electroválvula se cerrará de inmediato y el riego quedará bloqueado hasta su liberación manual.
 3. **Bitácora y Trazabilidad INSAI:** En la pestaña **Bitácora INSAI**, filtre los eventos por fecha o tipo (riego automático, manual, fallos o cortes eléctricos) y pulse **Exportar CSV** para archivar el respaldo fitosanitario y de consumo de agua.
-4. **Resiliencia ante Cortes Eléctricos:** Si ocurre una interrupción del suministro eléctrico, la electroválvula permanece normalmente cerrada (NC). Al restablecerse la energía, el ESP32 recupera automáticamente la configuración de cultivo desde la memoria NVS, sincroniza la hora con el RTC DS3231 y registra el evento `POWER_RECOVERY`.
+4. **Reentrenamiento Seguro (Campeón vs. Retador) y Restauración:** En la pestaña **Modelo TinyML**, descargue el CSV real de sensores (`>= 240` lecturas para pruebas en vivo; `>= 672` recomendado en producción) y ejecute el reentrenamiento INT8 en PC. El sistema aplica Replay Buffer climático sin fuga de datos, prioriza `F1-Macro`, veta cualquier caída mayor al `2 %` en el Recall de *Riego Profundo*, respalda el modelo previo (restaurable en 1 clic con **Restaurar Anterior**) y permite enviarlo por Wi-Fi local al ESP32 (`192.168.4.1`) sin recompilar C++.
+5. **Resiliencia ante Cortes Eléctricos:** Si ocurre una interrupción del suministro eléctrico, la electroválvula permanece normalmente cerrada (NC). Al restablecerse la energía, el ESP32 recupera automáticamente la configuración de cultivo desde la memoria NVS, sincroniza la hora con el RTC DS3231 y registra el evento `POWER_RECOVERY`.
 
 ---
 

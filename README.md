@@ -206,18 +206,18 @@ Un microcontrolador **ESP32** está optimizado para **inferencia en tiempo real*
 
 ```mermaid
 flowchart LR
-    ESP["1. ESP32 en Invernadero<br/>Graba /telemetry.csv en LittleFS"] -->|"Descarga CSV<br/>(Wi-Fi Local)"| PC["2. PC del Agrónomo (PWA)<br/>Pestaña 🧠 Modelo IA"]
-    PC -->|"retrain_pipeline.py<br/>MLP vs Conv1D (~20 s)"| VAL["3. Compuertas de Calidad<br/>Flash < 40 KB · Caída INT8 < 2.5 %<br/>Respaldo automático"]
-    VAL -->|"POST /api/model/upload<br/>(Wi-Fi Local, sin cables)"| ESP2["4. ESP32 Recarga en Caliente<br/>/model.tflite + /scaler.json"]
+    ESP["1. ESP32 en Invernadero<br/>Graba /telemetry.csv (ISO-8601)"] -->|"Descarga CSV<br/>(Wi-Fi Local)"| PC["2. PC del Agrónomo (PWA)<br/>Pestaña 🧠 Modelo TinyML"]
+    PC -->|"retrain_pipeline.py<br/>MLP vs Conv1D (~20 s)"| VAL["3. Campeón vs. Retador<br/>Replay sin fuga · F1-Macro<br/>Veto Clase 2 (2 %) · Respaldo"]
+    VAL -->|"POST /api/model/upload<br/>(Wi-Fi Local, sin cables)"| ESP2["4. ESP32 Recarga en Caliente<br/>/scaler.json + /model.tflite"]
 ```
 
 ### Flujo de 3 clics para el Agrónomo
-1. **Descargar datos reales:** En la pestaña **🧠 Modelo IA**, pulsa **`⬇️ Descargar Datos de Sensores (CSV)`** (`GET /api/telemetry/export.csv`).
-2. **Reentrenar en PC con validación Campeón vs. Retador:** Sube el CSV (`≥ 240` lecturas de 15 min para pruebas en vivo; `≥ 672` lecturas = 7 días recomendado en producción) y pulsa **`🧠 Iniciar Reentrenamiento INT8`**. [retrain_pipeline.py](ml_pipeline/retrain_pipeline.py) evalúa `TinyML_MLP` vs. `TinyML_Conv1D`, cuantiza a INT8 y aplica **3 salvaguardas MLOps de invernadero** antes de reemplazar al modelo activo (además de guardar respaldo automático con botón **`↩️ Restaurar Anterior`**):
+1. **Descargar datos reales:** En la pestaña **🧠 Modelo TinyML**, pulsa **`⬇️ Descargar Datos de Sensores (CSV)`** (`GET /api/telemetry/export.csv`). El pipeline acepta tanto ese CSV de 6 columnas como un CSV mínimo de 4 columnas (`timestamp, soil_moisture_pct, air_temp_c, air_humidity_pct`, en fecha ISO-8601 o segundos Unix) o el historial SQLite local (`local_db`), ordenando fechas automáticamente, filtrando cortes eléctricos y rechazando archivos con sensores dañados (`> 20 %` fuera de rango).
+2. **Reentrenar en PC con validación Campeón vs. Retador:** Sube el CSV (`≥ 240` lecturas de 15 min para pruebas en vivo; `≥ 672` lecturas = 7 días recomendado en producción) y pulsa **`🧠 Iniciar Reentrenamiento INT8`**. [retrain_pipeline.py](ml_pipeline/retrain_pipeline.py) evalúa `TinyML_MLP` vs. `TinyML_Conv1D`, cuantiza a INT8 y aplica **3 salvaguardas MLOps de invernadero** antes de reemplazar al modelo activo (además de guardar respaldo atómico completo con botón **`↩️ Restaurar Anterior`**):
    - **Mínimo configurable + margen estadístico:** `MIN_NEW_ROWS_DEMO = 240` no bloquea demostraciones cortas en vivo, pero exige un margen positivo (`+0.012`) cuando el lote nuevo tiene `< 672` lecturas y garantiza `≥ 100` ventanas de examen final.
    - **F1-Macro + Regla de Veto por Recall de Riego Profundo (Clase 2):** Prioriza `F1-Macro` sobre `Accuracy` frente a clases desbalanceadas y **rechaza automáticamente** cualquier Retador cuyo Recall en *Riego Profundo* caiga más de **2 %** respecto al Campeón, evitando falsos negativos que dejen secar el cultivo.
-   - **Replay Buffer Climático sin fuga de datos:** Separa primero cronológicamente `train / val / test` (con brecha temporal de 2 h) tanto en los datos nuevos como en el banco histórico multi-clima (excluyendo timestamps solapados) y luego une cada partición por separado (`train_new + train_hist`, `val_new + val_hist`, `test_new + test_hist`), evitando el olvido catastrófico estacional con cero *data leakage*.
-3. **Actualizar el ESP32 sin cables:** Conectado al Wi-Fi `Invernadero_Caracas_TinyML`, pulsa **`📡 Enviar al ESP32`** (`192.168.4.1`). El ESP32 guarda `/model.tflite` y `/scaler.json` en LittleFS y los activa en caliente (manteniendo `model_data.h` como respaldo seguro de fábrica).
+   - **Replay Buffer Climático sin fuga de datos:** Separa primero cronológicamente `train / val / test` (con brecha temporal de 2 h) tanto en los datos nuevos como en el banco histórico multi-clima (excluyendo timestamps solapados) y luego une cada partición por separado (`train_hist + train_new`, `val_hist + val_new`, `test_hist + test_new`), evitando el olvido catastrófico estacional con cero *data leakage*.
+3. **Actualizar el ESP32 sin cables:** Conectado al Wi-Fi `Invernadero_Caracas_TinyML`, pulsa **`📡 Enviar al ESP32`** (`192.168.4.1`). El ESP32 recibe `/scaler.json` y `/model.tflite` en LittleFS, valida la integridad del binario (si fuera inválido conserva `model_data.h` de fábrica y responde `HTTP 422`) y lo activa en caliente.
 
 <div align="center">
   <img src="docs/media/screenshots/09_modelo_ia_reentrenar.png" alt="Pestaña Modelo IA y Reentrenamiento en PC" width="90%" />
@@ -326,14 +326,15 @@ python run_project.py --production   # Inicia el servidor ocultando los atajos r
 ```text
 riego-predictivo-tinyml-caracas/
 ├── run_project.py            # Orquestador único CLI (--serve, --test, --rebuild-ml, --production)
-├── ml_pipeline/              # Pipeline de IA (Python): física causal, entrenamiento, INT8 y reentrenamiento
+├── ml_pipeline/              # Pipeline de IA (Python): física causal, entrenamiento, INT8 y MLOps
 │   ├── agronomy_physics.py   # Módulo único: física climática, hidráulica dinámica, reglas y filtro causal
+│   ├── tflite_utils.py       # Núcleo compartido DRY: limpieza causal, modelos Keras, TFLite INT8 y headers C++17
 │   ├── 01_data_generator.py
 │   ├── 02_eda_preprocess.py
 │   ├── 03_train_model.py
 │   ├── 04_quantize_tflm.py
 │   ├── 05_evaluate_metrics.py
-│   └── retrain_pipeline.py   # Reentrenamiento seguro en PC con compuertas de calidad y respaldo
+│   └── retrain_pipeline.py   # Reentrenamiento Campeón vs. Retador, Replay sin fuga, Veto Clase 2 y Rollback
 ├── data/                     # Datasets crudos/limpios, modelos (.keras / .tflite) y reportes JSON
 │   ├── raw/
 │   └── processed/
@@ -358,9 +359,11 @@ riego-predictivo-tinyml-caracas/
 
 ## ✅ Pruebas Automatizadas
 
-Ejecuta la suite completa (integridad causal de datos, restricciones Flash/RAM/precisión INT8, física multi-cultivo, seguridad PBKDF2/CSV/RBAC, paridad de contrato ESP32 ↔ PWA y veracidad documental):
+Ejecuta las **12 suites automatizadas** (integridad causal de datos, consistencia de headers C++17, restricciones Flash/RAM/precisión INT8, física multi-cultivo, seguridad PBKDF2/CSV/RBAC, paridad de contrato ESP32 ↔ PWA, veracidad documental y ciclo MLOps completo con Replay sin fuga, Veto Recall Clase 2, CSVs desordenados/con cortes y *Rollback* atómico):
 
 ```bash
+python run_project.py --test
+# o directamente:
 pytest tests/test_pipeline.py -v
 ```
 

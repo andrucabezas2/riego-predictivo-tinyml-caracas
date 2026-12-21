@@ -47,13 +47,14 @@ flowchart LR
 
 ---
 
-## 2. Flujo del Pipeline TinyML Causal v3 (Entrenamiento, Reentrenamiento y Despliegue INT8)
+## 2. Flujo del Pipeline TinyML Causal v3 (Entrenamiento, Reentrenamiento MLOps y Despliegue INT8)
 
 ```mermaid
 flowchart TD
-    P["agronomy_physics.py<br/>Modulo Unico: Fisica Climatica, Hidraulica Dinamica<br/>Reglas Multi-Cultivo y Filtro Causal Hampel-Kalman"] --> A
+    P["agronomy_physics.py + tflite_utils.py<br/>Nucleo Unico DRY: Fisica Climatica, Filtro Causal,<br/>Arquitecturas Keras, Cuantizacion INT8 y Headers C++17"] --> A
     P --> B
-    P --> I
+    P --> D
+    P --> F
     P --> J
 
     A["01_data_generator.py<br/>Simulador Fisico-Agronomico Caracas<br/>90 dias / 8.640 registros (15 min) + Ruido"] --> B["02_eda_preprocess.py<br/>Filtrado 100% Causal Hampel + Kalman 1D<br/>Ventanas 4x7 (1h) + Z-Score"]
@@ -62,9 +63,9 @@ flowchart TD
     D --> E["Modelo Ganador Float32<br/>TinyML_MLP (1.672 params, RMSE 0.63%)"]
     E --> F["04_quantize_tflm.py<br/>Full Integer Quantization INT8<br/>(Representative Dataset Caracas)"]
     F --> G["tinyml_irrigation_int8.tflite<br/>7.05 KB (< 40 KB) | Caida Acc: 0.077% | ~1.42 ms"]
-    G --> H["model_data.h + LittleFS /model.tflite<br/>Respaldo de fabrica + Actualizacion Wi-Fi sin recompilar"]
+    G --> H["model_data.h + LittleFS /model.tflite<br/>Respaldo de fabrica + Actualizacion Wi-Fi validada"]
     G --> I["05_evaluate_metrics.py<br/>Graficos 300 DPI + Simulacion 30 dias<br/>Ahorro Hidrico: 31.2% vs Temporizador"]
-    G --> J["user_app (FastAPI Modular + PWA ES6)<br/>Emulador Real-Time + Reentrenamiento PC (retrain_pipeline.py)"]
+    G --> J["user_app + retrain_pipeline.py<br/>Campeon vs. Retador · Replay Climatico sin Fuga<br/>Veto Recall Clase 2 (2%) · Rollback Atomico"]
 ```
 
 ---
