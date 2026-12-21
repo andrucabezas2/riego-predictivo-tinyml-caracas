@@ -26,6 +26,7 @@ namespace {
 alignas(16) uint8_t g_tensor_arena[TFLM_TENSOR_ARENA_SIZE];
 alignas(16) uint8_t g_dynamic_model_buf[40 * 1024];
 size_t              g_dynamic_model_len = 0;
+bool                g_using_dynamic_model = false;
 
 // Parametros de normalizacion dinamicos (por defecto los de fabrica en scaler_params.h)
 float g_feat_mean[TINYML_NUM_FEATURES];
@@ -124,6 +125,7 @@ float dequantizeInt8ToFloat(int8_t q, float scale, int32_t zero_point) {
 } // namespace
 
 bool reloadFromLittleFS() {
+    g_using_dynamic_model = false;
     loadDefaultScaler();
     tryLoadScalerFromLittleFS();
     if (LittleFS.exists("/model.tflite")) {
@@ -132,14 +134,26 @@ bool reloadFromLittleFS() {
             g_dynamic_model_len = f.read(g_dynamic_model_buf, f.size());
             f.close();
             if (initInterpreterFromBuffer(g_dynamic_model_buf, g_dynamic_model_len, "/model.tflite (LittleFS)")) {
+                g_using_dynamic_model = true;
                 return true;
             }
         } else if (f) {
             f.close();
         }
+        // Si el archivo subido es invalido o excede 40 KB, limpiarlo y restaurar modelo de fabrica
+        LittleFS.remove("/model.tflite");
+        g_dynamic_model_len = 0;
     }
     loadDefaultScaler();
     return initInterpreterFromBuffer(g_tinyml_model_data, g_tinyml_model_data_len, "model_data.h (Fabrica)");
+}
+
+bool isUsingDynamicModel() {
+    return g_using_dynamic_model;
+}
+
+size_t activeModelBytes() {
+    return g_using_dynamic_model ? g_dynamic_model_len : g_tinyml_model_data_len;
 }
 
 bool begin() {

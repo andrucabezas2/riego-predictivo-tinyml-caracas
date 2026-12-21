@@ -338,6 +338,10 @@ def start_retrain(req: RetrainRequest, user: dict = Depends(require_admin)):
     with _retrain_lock:
         if RETRAIN_STATE["running"]:
             raise HTTPException(status_code=409, detail="Ya hay un reentrenamiento en curso.")
+        RETRAIN_STATE["running"] = True
+        RETRAIN_STATE["progress"] = 5
+        RETRAIN_STATE["stage"] = "Iniciando reentrenamiento TinyML INT8 en PC..."
+        RETRAIN_STATE["error"] = None
 
     try:
         if req.source == "uploaded_csv":
@@ -362,15 +366,15 @@ def start_retrain(req: RetrainRequest, user: dict = Depends(require_admin)):
                 raise HTTPException(status_code=404, detail="Dataset base de Caracas no encontrado.")
             df_raw = pd.read_csv(raw_path)
     except HTTPException:
+        with _retrain_lock:
+            RETRAIN_STATE["running"] = False
+            RETRAIN_STATE["progress"] = 0
         raise
     except Exception as exc:
+        with _retrain_lock:
+            RETRAIN_STATE["running"] = False
+            RETRAIN_STATE["progress"] = 0
         raise HTTPException(status_code=400, detail=f"No se pudo leer el CSV: {exc}") from exc
-
-    with _retrain_lock:
-        RETRAIN_STATE["running"] = True
-        RETRAIN_STATE["progress"] = 5
-        RETRAIN_STATE["stage"] = "Iniciando reentrenamiento TinyML INT8 en PC..."
-        RETRAIN_STATE["error"] = None
 
     t = threading.Thread(
         target=_run_retrain_worker,
@@ -417,18 +421,19 @@ def deploy_model_to_esp32(req: DeployEsp32Request, user: dict = Depends(require_
     headers = {"X-Local-Pin": req.admin_pin.strip()}
     try:
         with httpx.Client(timeout=8.0) as client:
-            r1 = client.post(
-                f"http://{host}/api/model/upload?target=model",
-                content=tflite_path.read_bytes(),
-                headers={**headers, "Content-Type": "application/octet-stream"},
-            )
-            r1.raise_for_status()
-            r2 = client.post(
+            # Enviar primero el escalador Z-score y luego el binario .tflite para recarga consistente
+            r_sc = client.post(
                 f"http://{host}/api/model/upload?target=scaler",
                 content=scaler_path.read_bytes(),
                 headers={**headers, "Content-Type": "application/json"},
             )
-            r2.raise_for_status()
+            r_sc.raise_for_status()
+            r_md = client.post(
+                f"http://{host}/api/model/upload?target=model",
+                content=tflite_path.read_bytes(),
+                headers={**headers, "Content-Type": "application/octet-stream"},
+            )
+            r_md.raise_for_status()
     except Exception as exc:
         raise HTTPException(
             status_code=502,

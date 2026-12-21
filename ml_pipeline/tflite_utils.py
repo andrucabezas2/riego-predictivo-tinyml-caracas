@@ -189,20 +189,35 @@ def build_sliding_windows(
       X: (N, window_size, num_features)
       y_reg: (N,) -> predicted_soil_moisture_60m
       y_cls: (N,) -> irrigation_needed (0, 1, 2)
+    Si existe columna `timestamp`, descarta ventanas que crucen cortes electricos
+    o huecos temporales largos (> 25 min promedio por paso).
     """
+    if len(df) < window_size:
+        empty_x = np.zeros((0, window_size, len(FEATURE_COLS)), dtype=np.float32)
+        return empty_x, np.zeros((0,), dtype=np.float32), np.zeros((0,), dtype=np.int32)
+
     features = df[FEATURE_COLS].to_numpy(dtype=np.float32)
     y_reg_all = df["predicted_soil_moisture_60m"].to_numpy(dtype=np.float32)
     y_cls_all = df["irrigation_needed"].to_numpy(dtype=np.int32)
 
-    n_samples = len(df) - window_size + 1
+    n_candidates = len(df) - window_size + 1
+    valid_mask = np.ones(n_candidates, dtype=bool)
+    if "timestamp" in df.columns and n_candidates > 0:
+        ts = parse_sensor_timestamps(df["timestamp"]).reset_index(drop=True)
+        spans = (ts.iloc[window_size - 1 :].to_numpy() - ts.iloc[:n_candidates].to_numpy())
+        max_span = np.timedelta64(25 * max(1, window_size - 1), "m")
+        valid_mask = (spans >= np.timedelta64(0, "m")) & (spans <= max_span)
+
+    valid_indices = np.flatnonzero(valid_mask)
+    n_samples = len(valid_indices)
     X = np.zeros((n_samples, window_size, len(FEATURE_COLS)), dtype=np.float32)
     y_reg = np.zeros(n_samples, dtype=np.float32)
     y_cls = np.zeros(n_samples, dtype=np.int32)
 
-    for i in range(n_samples):
-        X[i] = features[i : i + window_size]
-        y_reg[i] = y_reg_all[i + window_size - 1]
-        y_cls[i] = y_cls_all[i + window_size - 1]
+    for out_idx, i in enumerate(valid_indices):
+        X[out_idx] = features[i : i + window_size]
+        y_reg[out_idx] = y_reg_all[i + window_size - 1]
+        y_cls[out_idx] = y_cls_all[i + window_size - 1]
 
     return X, y_reg, y_cls
 

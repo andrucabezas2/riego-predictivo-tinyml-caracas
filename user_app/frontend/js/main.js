@@ -69,6 +69,8 @@ function switchTab(tabName) {
     requestAnimationFrame(() => renderTelemetryCanvas(state.config, -1));
   } else if (tabName === "bitacora") {
     loadLogs();
+  } else if (tabName === "ia" && !state.productionView && !state.retrainPollTimer) {
+    pollRetrainStatus(true);
   } else if (tabName === "laboratorio") {
     loadThesisMetrics();
   }
@@ -556,7 +558,7 @@ function toggleAutoSim(forceState) {
 }
 
 // --- Reentrenamiento en PC ---
-async function pollRetrainStatus() {
+async function pollRetrainStatus(silentIdle = false) {
   try {
     const st = await requestApi("/api/model/retrain/status");
     const box = document.getElementById("retrain-progress-box");
@@ -565,9 +567,20 @@ async function pollRetrainStatus() {
     const resBox = document.getElementById("retrain-result-box");
     if (!box) return;
 
+    if (silentIdle && !st.running && !st.last_result && !st.error) {
+      state.backupAvailable = Boolean(st.backup_available);
+      updateRolePermissionsUI();
+      return;
+    }
+
     box.classList.remove("hidden");
     fill.style.width = `${st.progress || 0}%`;
     txt.textContent = `${st.progress || 0}% · ${st.stage || ""}`;
+
+    if (st.running && !state.retrainPollTimer) {
+      state.retrainPollTimer = setInterval(() => pollRetrainStatus(false), 1500);
+      return;
+    }
 
     if (!st.running) {
       clearInterval(state.retrainPollTimer);
@@ -575,7 +588,11 @@ async function pollRetrainStatus() {
       state.backupAvailable = Boolean(st.backup_available);
       updateRolePermissionsUI();
       if (st.error) {
-        showToast(st.error, "danger");
+        if (resBox) {
+          resBox.classList.remove("hidden");
+          resBox.innerHTML = `<strong>⚠️ Reentrenamiento detenido por validación</strong><br/>${escapeHtml(st.error)}`;
+        }
+        if (!silentIdle) showToast(st.error, "danger");
       } else if (st.last_result) {
         const r = st.last_result;
         resBox.classList.remove("hidden");
@@ -608,8 +625,10 @@ async function pollRetrainStatus() {
             replayTag
           )})` +
           champLine;
-        showToast(r.message || "Reentrenamiento completado.", approved ? "ok" : "warn");
-        refreshStatus();
+        if (!silentIdle) {
+          showToast(r.message || "Reentrenamiento completado.", approved ? "ok" : "warn");
+          refreshStatus();
+        }
       }
     }
   } catch (err) {
@@ -934,14 +953,15 @@ function bindEvents() {
       }
       const force_replace = Boolean(document.getElementById("chk-force-replace")?.checked);
       try {
+        document.getElementById("retrain-result-box")?.classList.add("hidden");
         await requestApi("/api/model/retrain", {
           method: "POST",
           body: JSON.stringify({ source, csv_content: csvContent, epochs: 25, force_replace }),
         });
         showToast("Reentrenamiento TinyML INT8 iniciado en segundo plano.");
         if (state.retrainPollTimer) clearInterval(state.retrainPollTimer);
-        await pollRetrainStatus();
-        state.retrainPollTimer = setInterval(pollRetrainStatus, 1500);
+        await pollRetrainStatus(false);
+        state.retrainPollTimer = setInterval(() => pollRetrainStatus(false), 1500);
       } catch (err) {
         showToast(err.message, "danger");
       }

@@ -87,6 +87,8 @@ namespace SensorManager {
 namespace TinyMLEngine {
     bool begin();
     bool reloadFromLittleFS();
+    bool isUsingDynamicModel();
+    size_t activeModelBytes();
     bool pushReading(const SensorReading& reading, float time_since_irr_min);
     bool isWindowReady();
     TinyMLPrediction runInference();

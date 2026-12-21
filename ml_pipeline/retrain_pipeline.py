@@ -49,6 +49,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from ml_pipeline.tflite_utils import (
     FEATURE_COLS,
+    PHYSICAL_BOUNDS,
     WINDOW_SIZE,
     build_cnn1d_model,
     build_mlp_model,
@@ -58,6 +59,7 @@ from ml_pipeline.tflite_utils import (
     evaluate_tflite_bytes,
     export_model_c_header,
     export_scaler_header,
+    parse_sensor_timestamps,
 )
 
 logger = logging.getLogger(__name__)
@@ -118,29 +120,56 @@ def _prepare_dataframe(
         raise ValueError(
             f"El CSV no contiene las columnas obligatorias: {', '.join(sorted(missing))}."
         )
-    if check_min_rows and len(df_raw) < MIN_NEW_ROWS_DEMO:
+
+    df = df_raw.copy()
+    try:
+        df["timestamp"] = parse_sensor_timestamps(df["timestamp"])
+    except Exception as exc:
+        raise ValueError(f"Formato de fecha/hora inválido en columna 'timestamp': {exc}") from exc
+
+    df = df.dropna(subset=["timestamp"]).sort_values("timestamp", kind="mergesort")
+    df = df.drop_duplicates(subset=["timestamp"], keep="last").reset_index(drop=True)
+
+    if check_min_rows and len(df) < MIN_NEW_ROWS_DEMO:
         raise ValueError(
-            f"Datos insuficientes ({len(df_raw)} registros). Se requieren al menos "
+            f"Datos válidos insuficientes ({len(df)} registros únicos). Se requieren al menos "
             f"{MIN_NEW_ROWS_DEMO} lecturas cada 15 min (~2.5 días; recomendado {RECOMMENDED_PROD_ROWS} = 7 días)."
         )
 
+    # Rechazar CSVs corruptos con sensores mayoritariamente desconectados (> 20 % fuera de rango / NaN)
+    if check_min_rows and len(df) > 0:
+        for col in ("soil_moisture_pct", "air_temp_c", "air_humidity_pct"):
+            low, high = PHYSICAL_BOUNDS[col]
+            vals = pd.to_numeric(df[col], errors="coerce")
+            valid_ratio = float(((vals >= low) & (vals <= high)).mean())
+            if valid_ratio < 0.80:
+                raise ValueError(
+                    f"La columna '{col}' tiene demasiadas lecturas inválidas o fuera de rango físico "
+                    f"({(1.0 - valid_ratio) * 100:.0f} % dañadas). Revisa el sensor o el archivo CSV."
+                )
+
     has_ground_truth_labels = (
-        "predicted_soil_moisture_60m" in df_raw.columns
-        and "irrigation_needed" in df_raw.columns
-        and not df_raw["predicted_soil_moisture_60m"].isna().any()
-        and not df_raw["irrigation_needed"].isna().any()
+        "predicted_soil_moisture_60m" in df.columns
+        and "irrigation_needed" in df.columns
+        and not df["predicted_soil_moisture_60m"].isna().any()
+        and not df["irrigation_needed"].isna().any()
     )
 
-    df_clean = clean_sensor_series(df_raw)
+    df_clean = clean_sensor_series(df)
 
     opt_min = float(crop_config.get("soil_opt_min", 55.0))
     crit = float(crop_config.get("soil_critical", 42.0))
     custom_thresholds = abs(opt_min - 55.0) > 1e-3 or abs(crit - 42.0) > 1e-3
 
     # En telemetria real de campo (CSV exportado o SQLite `local_db`), el objetivo real
-    # a +60 min es la humedad observada 4 pasos despues (`shift(-4)`).
+    # a +60 min es la humedad observada 4 pasos despues, verificando continuidad temporal (~60 min)
+    # para no cruzar apagones o desconexiones largas.
     if not has_ground_truth_labels:
-        df_clean["predicted_soil_moisture_60m"] = df_clean["soil_moisture_pct"].shift(-4)
+        horizon_dt = df_clean["timestamp"].shift(-4) - df_clean["timestamp"]
+        contiguous_60m = (horizon_dt >= pd.Timedelta(minutes=40)) & (horizon_dt <= pd.Timedelta(minutes=80))
+        df_clean["predicted_soil_moisture_60m"] = np.where(
+            contiguous_60m, df_clean["soil_moisture_pct"].shift(-4), np.nan
+        )
 
     if not has_ground_truth_labels or custom_thresholds:
         t60 = df_clean["predicted_soil_moisture_60m"]
@@ -155,6 +184,11 @@ def _prepare_dataframe(
         subset=["predicted_soil_moisture_60m", "irrigation_needed"]
     ).reset_index(drop=True)
     df_clean["irrigation_needed"] = df_clean["irrigation_needed"].astype(int)
+
+    if check_min_rows and len(df_clean) < (WINDOW_SIZE + 20):
+        raise ValueError(
+            "El CSV contiene demasiados cortes temporales seguidos y no permite formar ventanas continuas de 1 hora."
+        )
     return df_clean
 
 
@@ -374,6 +408,10 @@ def _evaluate_current_champion(
 
 
 def _build_rejection_message(
+    meets_flash: bool,
+    meets_drop: bool,
+    meets_rmse: bool,
+    acc_drop_pct: float,
     cls2_veto_ok: bool,
     beats_champion: bool,
     meets_min_test: bool,
@@ -384,6 +422,18 @@ def _build_rejection_message(
     champion_on_new_test: dict[str, Any] | None,
     champion_eval_error: str | None,
 ) -> str:
+    if not meets_flash:
+        return (
+            f"Modelo rechazado por límite de memoria ESP32: {int8_metrics['size_kb']} KB excede el máximo de 40 KB."
+        )
+    if not meets_rmse:
+        return (
+            f"Modelo rechazado por error físico excesivo: RMSE {int8_metrics['rmse_pct']:.2f} % supera el límite seguro de 5.00 %."
+        )
+    if not meets_drop:
+        return (
+            f"Modelo rechazado por degradación en cuantización INT8 ({acc_drop_pct:.2f} % >= 2.50 % máximo permitido)."
+        )
     if champion_eval_error and not beats_champion:
         return (
             f"Reemplazo bloqueado por seguridad: no se pudo evaluar el Campeón actual ({champion_eval_error}). "
@@ -413,6 +463,25 @@ def _build_rejection_message(
     return "Modelo rechazado por compuerta de calidad (se conservó el modelo actual intacto)."
 
 
+BACKUP_ARTIFACT_NAMES = (
+    "tinyml_irrigation_int8.tflite",
+    "tinyml_irrigation_fp32.tflite",
+    "scaler_params.json",
+    "quantization_report.json",
+)
+
+
+def _atomic_write_bytes(path: Path, content: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_bytes(content)
+    os.replace(tmp, path)
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    _atomic_write_bytes(path, text.encode("utf-8"))
+
+
 def _backup_and_persist_model(
     selected_name: str,
     fp32_bytes: bytes,
@@ -430,16 +499,16 @@ def _backup_and_persist_model(
     replay_meta: dict[str, Any],
     split_sizes: dict[str, int],
 ) -> None:
-    """Respalda el Campeon actual en `data/processed/backup/` y persiste el nuevo modelo INT8 + headers C++."""
+    """Respalda el Campeon actual en `data/processed/backup/` y persiste atomicamente el nuevo modelo INT8 + headers C++."""
     backup_dir = PROC_DIR / "backup"
     backup_dir.mkdir(parents=True, exist_ok=True)
-    for fname in ("tinyml_irrigation_int8.tflite", "scaler_params.json", "quantization_report.json"):
+    for fname in BACKUP_ARTIFACT_NAMES:
         src = PROC_DIR / fname
         if src.exists():
             shutil.copy2(src, backup_dir / fname)
 
-    (PROC_DIR / "tinyml_irrigation_fp32.tflite").write_bytes(fp32_bytes)
-    (PROC_DIR / "tinyml_irrigation_int8.tflite").write_bytes(int8_bytes)
+    _atomic_write_bytes(PROC_DIR / "tinyml_irrigation_fp32.tflite", fp32_bytes)
+    _atomic_write_bytes(PROC_DIR / "tinyml_irrigation_int8.tflite", int8_bytes)
 
     scaler_json = {
         "window_size": WINDOW_SIZE,
@@ -453,7 +522,7 @@ def _backup_and_persist_model(
         "replay_buffer": replay_meta,
         "splits": split_sizes,
     }
-    (PROC_DIR / "scaler_params.json").write_text(json.dumps(scaler_json, indent=2), encoding="utf-8")
+    _atomic_write_text(PROC_DIR / "scaler_params.json", json.dumps(scaler_json, indent=2))
 
     quant_report = {
         "model_name": selected_name,
@@ -466,7 +535,7 @@ def _backup_and_persist_model(
         "meets_accuracy_drop_2pct": acc_drop_pct < 2.0,
         "retrained_at_utc": timestamp_utc,
     }
-    (PROC_DIR / "quantization_report.json").write_text(json.dumps(quant_report, indent=2), encoding="utf-8")
+    _atomic_write_text(PROC_DIR / "quantization_report.json", json.dumps(quant_report, indent=2))
 
     export_scaler_header(mean, std, y_reg_mean, y_reg_std, FW_INC_DIR / "scaler_params.h")
     export_model_c_header(int8_bytes, FW_INC_DIR / "model_data.h", model_name=selected_name)
@@ -599,6 +668,10 @@ def retrain_from_dataframe(
 
     if not approved:
         result["message"] = _build_rejection_message(
+            meets_flash,
+            meets_drop,
+            meets_rmse,
+            acc_drop_pct,
             cls2_veto_ok,
             beats_champion,
             meets_min_test,
@@ -650,15 +723,15 @@ def has_backup_model() -> bool:
 
 
 def restore_backup_model() -> dict[str, Any]:
-    """Restaura el modelo INT8, escalador Z-score y headers C++ desde `data/processed/backup/`."""
+    """Restaura atomicamente el modelo INT8/FP32, escalador Z-score y headers C++ desde `data/processed/backup/`."""
     if not has_backup_model():
         raise FileNotFoundError("No existe un respaldo previo en data/processed/backup/.")
 
     backup_dir = PROC_DIR / "backup"
-    for fname in ("tinyml_irrigation_int8.tflite", "scaler_params.json", "quantization_report.json"):
+    for fname in BACKUP_ARTIFACT_NAMES:
         src = backup_dir / fname
         if src.exists():
-            shutil.copy2(src, PROC_DIR / fname)
+            _atomic_write_bytes(PROC_DIR / fname, src.read_bytes())
 
     int8_bytes = (PROC_DIR / "tinyml_irrigation_int8.tflite").read_bytes()
     sc = json.loads((PROC_DIR / "scaler_params.json").read_text(encoding="utf-8"))

@@ -668,10 +668,12 @@ class ESP32SimulatorBridge:
         return [dict(r) for r in reversed(rows)]
 
     def reload_model_live(self, actor: str = "agronomo") -> dict[str, Any]:
-        """Recarga el modelo TinyML INT8 y escalador Z-score en caliente tras reentrenar."""
+        """Recarga el modelo TinyML INT8 y escalador Z-score en caliente y recalcula el pronostico al instante."""
         with self._lock:
             self._reload_model_and_scaler()
-            self.window_buf.clear()
+            # `self.window_buf` almacena lecturas fisicas crudas (sin normalizar): reevaluamos de inmediato
+            if len(self.window_buf) == 4 and not self.soil_sensor_fault:
+                self.last_prediction = self._run_tinyml_int8()
             self.log_event(
                 "MODEL_UPDATED",
                 f"Nuevo modelo TinyML INT8 ({round(self.tflite_path.stat().st_size / 1024.0, 2)} KB) recargado en vivo.",

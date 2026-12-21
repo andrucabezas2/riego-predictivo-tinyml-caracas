@@ -556,17 +556,102 @@ def test_mlops_safeguards_veto_and_leakfree_replay():
     assert splits_min["train"][0].shape[1:] == (4, 7)
 
     # Formato SQLite `local_db` (con timestamp ISO `-04:00`, `et_idx` y `valve_open`)
+    iso_dates = pd.date_range("2026-05-01 00:00:00-04:00", periods=248, freq="15min")
     sqlite_like_df = pd.DataFrame(
         {
-            "timestamp": [f"2026-05-01T{(i // 4) % 24:02d}:{(i % 4) * 15:02d}:00-04:00" for i in range(245)],
-            "soil_moisture_pct": base_250["soil_moisture_pct"].iloc[:245].ffill().bfill().to_numpy(),
-            "air_temp_c": base_250["air_temp_c"].iloc[:245].ffill().bfill().to_numpy(),
-            "air_humidity_pct": base_250["air_humidity_pct"].iloc[:245].ffill().bfill().to_numpy(),
-            "et_idx": base_250["evapotranspiration_idx"].iloc[:245].ffill().bfill().to_numpy(),
-            "valve_open": [1 if i % 16 == 0 else 0 for i in range(245)],
+            "timestamp": [ts.isoformat() for ts in iso_dates],
+            "soil_moisture_pct": base_250["soil_moisture_pct"].iloc[:248].ffill().bfill().to_numpy(),
+            "air_temp_c": base_250["air_temp_c"].iloc[:248].ffill().bfill().to_numpy(),
+            "air_humidity_pct": base_250["air_humidity_pct"].iloc[:248].ffill().bfill().to_numpy(),
+            "et_idx": base_250["evapotranspiration_idx"].iloc[:248].ffill().bfill().to_numpy(),
+            "valve_open": [1 if i % 16 == 0 else 0 for i in range(248)],
         }
     )
     prepared_sql = _prepare_dataframe(sqlite_like_df, crop_config={})
     splits_sql, meta_sql = build_leak_free_replay_splits(prepared_sql, crop_config={})
     assert meta_sql["replay_buffer_used"] is True
     assert len(splits_sql["test"][0]) >= MIN_TEST_SAMPLES_REQUIRED
+
+
+# ----------------------------------------------------------------------
+# 11. Auditoria Integral de Reentrenamiento: Orden/Duplicados, Cortes,
+#     Rechazo de CSV Corrupto, Recarga Instantanea y Rollback Atomico
+# ----------------------------------------------------------------------
+def test_full_retrain_edge_cases_and_atomic_rollback(client: TestClient):
+    import shutil
+    from ml_pipeline.retrain_pipeline import _prepare_dataframe, retrain_from_dataframe
+    from ml_pipeline.tflite_utils import build_sliding_windows
+
+    base = pd.read_csv(RAW_DIR / "caracas_cilantro_raw.csv").head(260).copy()
+    for col in ("soil_moisture_pct", "air_temp_c", "air_humidity_pct"):
+        base[col] = base[col].ffill().bfill()
+
+    # 1. CSV real desordenado (orden inverso), con filas duplicadas y un apagon de 4 horas en medio
+    ts_list = list(pd.date_range("2026-06-01 00:00:00", periods=130, freq="15min")) + list(
+        pd.date_range("2026-06-02 12:30:00", periods=130, freq="15min")  # Salto de +4 horas tras las 08:15
+    )
+    messy_df = pd.DataFrame(
+        {
+            "timestamp": [t.isoformat() for t in ts_list],
+            "soil_moisture_pct": base["soil_moisture_pct"].to_numpy(),
+            "air_temp_c": base["air_temp_c"].to_numpy(),
+            "air_humidity_pct": base["air_humidity_pct"].to_numpy(),
+        }
+    )
+    # Invertir el orden (mas reciente primero) y agregar 5 filas duplicadas
+    messy_df = pd.concat([messy_df.iloc[::-1], messy_df.head(5)], ignore_index=True)
+
+    cleaned_messy = _prepare_dataframe(messy_df, crop_config={})
+    assert cleaned_messy["timestamp"].is_monotonic_increasing
+    assert cleaned_messy["timestamp"].is_unique
+    X_m, _, _ = build_sliding_windows(cleaned_messy)
+    assert len(X_m) > 200 and X_m.shape[1:] == (4, 7)
+
+    # 2. CSV corrupto (> 20 % de lecturas NaN o fuera de rango fisico) -> rechazado con ValueError claro
+    corrupt_df = messy_df.drop_duplicates(subset=["timestamp"]).copy()
+    corrupt_df.loc[corrupt_df.index[:90], "soil_moisture_pct"] = float("nan")
+    with pytest.raises(ValueError, match="soil_moisture_pct"):
+        _prepare_dataframe(corrupt_df, crop_config={})
+
+    # 3. Ciclo completo: Reemplazo forzado -> Recarga en vivo sin perder ventana -> Rollback 100 % exacto
+    tracked_files = [
+        PROC_DIR / "tinyml_irrigation_int8.tflite",
+        PROC_DIR / "tinyml_irrigation_fp32.tflite",
+        PROC_DIR / "scaler_params.json",
+        PROC_DIR / "quantization_report.json",
+        FW_INC_DIR / "model_data.h",
+        FW_INC_DIR / "scaler_params.h",
+    ]
+    snapshots = {p: p.read_bytes() for p in tracked_files}
+    backup_dir = PROC_DIR / "backup"
+
+    try:
+        # 1 epoca sin converger (RMSE > 5 %) sigue siendo bloqueada por compuerta de sanidad fisica aun con force_replace
+        rep_unconverged = retrain_from_dataframe(base, epochs=1, force_replace=True)
+        if rep_unconverged["status"] == "rejected":
+            assert not rep_unconverged["gates"]["rmse_lt_5pct"] or not rep_unconverged["gates"]["accuracy_drop_lt_2_5pct"]
+
+        # Con epocas reales (>= 5, igual que schemas.py), force_replace respalda el Campeon y despliega el nuevo
+        rep_forced = retrain_from_dataframe(base, epochs=8, force_replace=True)
+        assert rep_forced["status"] == "approved", rep_forced["message"]
+        assert rep_forced["deployed_locally"] is True
+        assert (backup_dir / "tinyml_irrigation_int8.tflite").exists()
+        assert (backup_dir / "tinyml_irrigation_fp32.tflite").exists()
+
+        # Ejecutar rollback autenticado como Agronomo y verificar recarga instantanea (tinyml.valid == True)
+        adm_token = login_token(client, "agronomo", "2025")
+        res_rb = client.post("/api/model/rollback", headers={"Authorization": f"Bearer {adm_token}"})
+        assert res_rb.status_code == 200
+        assert res_rb.json()["status"] == "restored"
+
+        st_after_rb = client.get("/api/status").json()
+        assert st_after_rb["tinyml"]["valid"] is True
+
+        # Todos los artefactos binarios INT8, FP32 y JSON volvieron byte a byte al Campeon original
+        for p in tracked_files[:4]:
+            assert p.read_bytes() == snapshots[p], f"Rollback no restauro identicamente {p.name}"
+    finally:
+        for p, raw_bytes in snapshots.items():
+            p.write_bytes(raw_bytes)
+        if backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)

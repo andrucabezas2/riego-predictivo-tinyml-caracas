@@ -169,7 +169,7 @@ void begin(AgronomicConfig* cfg_ptr, SensorReading* last_reading_ptr,
 
         JsonObject minfo = doc["model_info"].to<JsonObject>();
         minfo["model_name"]      = "TinyML_MLP";
-        minfo["size_kb"]         = static_cast<float>(g_tinyml_model_data_len) / 1024.0f;
+        minfo["size_kb"]         = static_cast<float>(TinyMLEngine::activeModelBytes()) / 1024.0f;
         minfo["tensor_arena_kb"] = static_cast<float>(TFLM_TENSOR_ARENA_SIZE) / 1024.0f;
 
         JsonObject sens = doc["sensors"].to<JsonObject>();
@@ -463,15 +463,19 @@ void begin(AgronomicConfig* cfg_ptr, SensorReading* last_reading_ptr,
             }
             String target = req->hasParam("target") ? req->getParam("target")->value() : "model";
             bool ok = true;
+            bool dynamic_loaded = true;
             if (target == "scaler" || target == "model") {
                 ScopedMutex lock(g_mutex);
                 ok = TinyMLEngine::reloadFromLittleFS();
+                if (target == "model") {
+                    dynamic_loaded = TinyMLEngine::isUsingDynamicModel();
+                }
             }
-            if (ok) {
+            if (ok && dynamic_loaded) {
                 StorageRTC::appendAuditLog(StorageRTC::getEpochNow(), "MODEL_UPDATED", "Modelo TinyML INT8 actualizado via Wi-Fi local", 0.0f);
                 req->send(200, "application/json", "{\"status\":\"model_reloaded\"}");
             } else {
-                req->send(500, "application/json", "{\"detail\":\"Error recargando modelo; se mantiene respaldo de fabrica\"}");
+                req->send(422, "application/json", "{\"detail\":\"Binario TFLite invalido o mayor a 40 KB; se conservo respaldo seguro de fabrica\"}");
             }
         },
         nullptr,
